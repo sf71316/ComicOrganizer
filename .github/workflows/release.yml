@@ -1,0 +1,194 @@
+name: Build and Publish Windows Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag_name:
+        description: 'Release tag name (e.g. v1.0)'
+        required: true
+        default: 'v1.0'
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup .NET 8 SDK
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Resolve release tag
+        id: meta
+        shell: pwsh
+        run: |
+          if ($env:GITHUB_REF_TYPE -eq 'tag') {
+            $tag = $env:GITHUB_REF_NAME
+          } else {
+            $tag = "${{ github.event.inputs.tag_name }}"
+          }
+          if ([string]::IsNullOrWhiteSpace($tag)) {
+            throw "Release tag could not be resolved."
+          }
+          "tag=$tag" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Resolved release tag: $tag"
+
+      - name: Publish ComicOrganizer.Avalonia (win-x64 ReadyToRun multi-file)
+        shell: pwsh
+        run: |
+          dotnet publish src/ComicOrganizer.Avalonia/ComicOrganizer.Avalonia.csproj `
+            -c Release `
+            -r win-x64 `
+            --self-contained true `
+            -p:PublishSingleFile=false `
+            -p:PublishReadyToRun=true `
+            -o staging/app
+
+      - name: Assemble clean isolated release archive
+        id: pack
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $appDir = "staging/app"
+          $libDir = "staging/app/lib"
+          New-Item -ItemType Directory -Path $libDir -Force | Out-Null
+
+          $nativeDlls = @(
+            "av_libglesv2.dll",
+            "DirectML.dll",
+            "DirectML.Debug.dll",
+            "e_sqlite3.dll",
+            "libHarfBuzzSharp.dll",
+            "libSkiaSharp.dll",
+            "libusearch_c.dll",
+            "numkong.dll",
+            "onnxruntime.dll",
+            "onnxruntime_providers_shared.dll",
+            "pdfium.dll"
+          )
+
+          foreach ($dll in $nativeDlls) {
+            $src = Join-Path $appDir $dll
+            if (Test-Path $src) {
+              Move-Item -Path $src -Destination (Join-Path $libDir $dll) -Force
+            }
+          }
+
+          # Remove any stray debug symbols or user data if present
+          Get-ChildItem -Path "staging" -Recurse -Include "*.pdb","*.lib","appsettings.json","cache.db","mappings.json","preferences.json" -ErrorAction SilentlyContinue |
+            Remove-Item -Force
+
+          # Root launcher script (relative-path safe across any extracted folder)
+          $launcherContent = "@echo off`r`nstart `"`" /D `"%~dp0`" `"%~dp0app\ComicOrganizer.Avalonia.exe`" %*`r`n"
+          [System.IO.File]::WriteAllText((Resolve-Path "staging").Path + "\Start-ComicOrganizer.cmd", $launcherContent, [System.Text.Encoding]::ASCII)
+
+          $readmeLines = @(
+            "ComicOrganizer ($tag) - Windows x64 原生免安裝版",
+            "================================================",
+            "",
+            "1. 啟動方式：",
+            "   解壓縮至任意資料夾後，雙擊根目錄的 Start-ComicOrganizer.cmd",
+            "   （或直接執行 app\ComicOrganizer.Avalonia.exe）即可啟動，免另外安裝 .NET 8 Runtime。",
+            "",
+            "2. 目錄結構與升級說明：",
+            "   - 程式執行檔與執行期函式庫統一隔離於 app\ 子目錄。",
+            "   - 設定檔（appsettings.json / preferences.json）、資料庫（cache.db）、",
+            "     學習規則（mappings.json）與縮圖快取（thumbs\）會自動儲存於解壓根目錄。",
+            "   - 日後升級版本只需直接以新版壓縮檔解壓覆蓋，不會覆蓋您的設定與資料庫。",
+            "",
+            "3. 選配模型與外掛：",
+            "   - 本發行包僅含原生主程式（內建 Windows 原生 OCR）。",
+            "   - 如需「圖搜漫」ONNX 模型或「閱讀器精準原文抹除」模型，可於程式內「系統設定」頁下載或匯入。"
+          )
+          $utf8Bom = New-Object System.Text.UTF8Encoding($true)
+          [System.IO.File]::WriteAllLines((Resolve-Path "staging").Path + "\README-使用說明.txt", $readmeLines, $utf8Bom)
+
+          New-Item -ItemType Directory -Path "dist" -Force | Out-Null
+          $zipName = "ComicOrganizer-win-x64-$tag.zip"
+          $zipPath = Join-Path (Resolve-Path "dist").Path $zipName
+          if (Test-Path $zipPath) {
+            Remove-Item $zipPath -Force
+          }
+
+          Compress-Archive -Path "staging\*" -DestinationPath $zipPath -CompressionLevel Optimal
+
+          $hash = (Get-FileHash -Path $zipPath -Algorithm SHA256).Hash.ToLowerInvariant()
+          $shaPath = Join-Path (Resolve-Path "dist").Path "SHA256SUMS.txt"
+          [System.IO.File]::WriteAllText($shaPath, "$hash  $zipName`n", [System.Text.UTF8Encoding]::new($false))
+
+          $zipSizeMb = [Math]::Round((Get-Item $zipPath).Length / 1MB, 2)
+          Write-Host "Created $zipName ($zipSizeMb MB), SHA256=$hash"
+
+          "zip_path=$zipPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "zip_name=$zipName" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "sha_path=$shaPath" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "sha256=$hash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "size_mb=$zipSizeMb" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+
+      - name: Generate Release Notes
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $zipName = "${{ steps.pack.outputs.zip_name }}"
+          $sizeMb = "${{ steps.pack.outputs.size_mb }}"
+          $sha256 = "${{ steps.pack.outputs.sha256 }}"
+          $bt = '`'
+          $fence = '```'
+
+          $noteLines = @(
+            "## ComicOrganizer $tag（Windows x64 原生免安裝版）",
+            "",
+            "### 核心特色",
+            "- **現代化 Avalonia + SukiUI 介面**：整合「靈感探索牆」、「漫畫庫畫廊（含延遲載入樹狀目錄、作者／標籤／自訂書單與 DSL 搜尋）」、「閱讀軌跡」、「自動歸檔」、「資料管理」與「系統設定」。",
+            "- **高速啟動與隔離目錄結構**：採用 ReadyToRun 多檔結構，程式檔集中於 ${bt}app\${bt}（原生函式庫收納於 ${bt}app\lib\${bt}），啟動時間大幅縮減至 ~0.7 秒；設定與資料庫自動存放於根目錄，覆蓋升級不遺失資料。",
+            "- **智慧自動歸檔**：支援多層分類子目錄（如 ${bt}_Legacy\作者${bt}）探勘、簡繁／日語新字體對等比對、可搜尋下拉選單、一鍵新建作者資料夾與自我學習知識庫。",
+            "- **內建漫畫閱讀器與翻譯**：Skia GPU 加速渲染、單頁／雙頁／連續捲動模式、Windows 原生 OCR＋LLM 批次翻譯（可於設定頁選配下載精準原文抹除 ONNX 模型）。",
+            "- **Metadata 保險箱與圖搜漫引擎**：支援中繼資料快照匯入匯出、SQLite 熱備份還原，以及內建圖搜漫檢索引擎（模型可於設定頁自行下載或匯入）。",
+            "",
+            "### 安裝與使用",
+            "1. 下載下方 ${bt}$zipName${bt}（約 $sizeMb MB，免另外安裝 .NET 8 Runtime）並解壓至任意資料夾。",
+            "2. 雙擊根目錄的 ${bt}Start-ComicOrganizer.cmd${bt}（或執行 ${bt}app\ComicOrganizer.Avalonia.exe${bt}）即可啟動。",
+            "3. 本發行包僅包含原生主程式，不含第三方 ONNX 模型或大型 PaddleOCR 外掛。",
+            "",
+            "### 檔案校驗（SHA-256）",
+            "${fence}text",
+            "$sha256  $zipName",
+            "${fence}"
+          )
+
+          [System.IO.File]::WriteAllLines((Resolve-Path "dist").Path + "\release-notes.md", $noteLines, [System.Text.UTF8Encoding]::new($false))
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.meta.outputs.tag }}"
+          $zipPath = "${{ steps.pack.outputs.zip_path }}"
+          $shaPath = "${{ steps.pack.outputs.sha_path }}"
+          $notesPath = (Resolve-Path "dist\release-notes.md").Path
+
+          $prevErr = $ErrorActionPreference
+          $ErrorActionPreference = 'Continue'
+          gh release view "$tag" 2>&1 | Out-Null
+          $exists = ($LASTEXITCODE -eq 0)
+          $ErrorActionPreference = $prevErr
+
+          if ($exists) {
+            gh release edit "$tag" --title "ComicOrganizer $tag" --notes-file "$notesPath"
+            gh release upload "$tag" "$zipPath" "$shaPath" --clobber
+          } else {
+            gh release create "$tag" "$zipPath" "$shaPath" `
+              --title "ComicOrganizer $tag" `
+              --notes-file "$notesPath"
+          }

@@ -1149,8 +1149,18 @@ public sealed class Phase4ManagementTests : IDisposable
         // 模擬非 .NET 原生 DLL（如 mkldnn.dll / PaddleOCR.dll）不應造成崩潰或誤判為外掛
         File.WriteAllBytes(Path.Combine(pluginSubDir, "fake_native.dll"), [0x4D, 0x5A, 0x90, 0x00, 0x03, 0x00]);
 
-        using var ctx = new AppDataContext(explicitDataDirectory: parentDir, forceReadOnlyDatabase: true);
-        Assert.Equal(parentDir, ctx.DataDirectory);
+        // 1. 已有 appsettings.json 的父目錄結構應直接解析至上層目錄（非開發共用模式）
+        var (resolvedExisting, isSharedExisting) = AppDataContext.ResolveDataDirectoryForBase(appDir, null, Array.Empty<string>());
+        Assert.Equal(parentDir, resolvedExisting);
+        Assert.False(isSharedExisting);
+
+        // 2. 全新解壓尚無 appsettings.json / cache.db 的隔離 app\ 目錄，亦應自動將父目錄作為資料目錄
+        var freshRoot = CreateTempDir("FreshIsolatedRoot");
+        var freshAppDir = Path.Combine(freshRoot, "app");
+        Directory.CreateDirectory(freshAppDir);
+        var (resolvedFresh, isSharedFresh) = AppDataContext.ResolveDataDirectoryForBase(freshAppDir, null, Array.Empty<string>());
+        Assert.Equal(freshRoot, resolvedFresh);
+        Assert.False(isSharedFresh);
 
         var engines = SkiaOcrPluginManager.GetAvailableEngines();
         Assert.NotEmpty(engines);

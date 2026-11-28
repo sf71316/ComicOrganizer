@@ -362,8 +362,14 @@ public sealed class AppDataContext : IDisposable
     }
 
     private static (string DirectoryPath, bool IsSharedDev) ResolveDataDirectory(string? explicitDataDirectory, string[]? args)
+        => ResolveDataDirectoryForBase(AppContext.BaseDirectory, explicitDataDirectory, args);
+
+    internal static (string DirectoryPath, bool IsSharedDev) ResolveDataDirectoryForBase(
+        string rawBaseDirectory,
+        string? explicitDataDirectory,
+        string[]? args)
     {
-        var baseDir = NormalizeDirectoryPath(AppContext.BaseDirectory);
+        var baseDir = NormalizeDirectoryPath(rawBaseDirectory);
 
         // (1) 建構參數 / CLI --data-dir / 環境變數 COMIC_ORGANIZER_DATA_DIR
         var overrideDir = !string.IsNullOrWhiteSpace(explicitDataDirectory)
@@ -385,13 +391,21 @@ public sealed class AppDataContext : IDisposable
             return (baseDir, false);
         }
 
-        // (2b) 隔離式 app\ 子目錄部署：自動辨識上一層父目錄的資料與設定
+        // (2b) 隔離式 app\ 子目錄部署：自動辨識上一層父目錄的資料與設定（含全新解壓尚無設定檔情境）
         var parentDir = Directory.GetParent(baseDir)?.FullName;
         if (!string.IsNullOrEmpty(parentDir))
         {
             var normalizedParent = NormalizeDirectoryPath(parentDir);
             if (File.Exists(Path.Combine(normalizedParent, "cache.db"))
                 || File.Exists(Path.Combine(normalizedParent, "appsettings.json")))
+            {
+                return (normalizedParent, false);
+            }
+
+            bool isAppSubdir = string.Equals(Path.GetFileName(baseDir), "app", StringComparison.OrdinalIgnoreCase);
+            bool looksLikeDevBuildParent = string.Equals(Path.GetFileName(normalizedParent), "bin", StringComparison.OrdinalIgnoreCase)
+                || Directory.EnumerateFiles(normalizedParent, "*.csproj", SearchOption.TopDirectoryOnly).Any();
+            if (isAppSubdir && !looksLikeDevBuildParent)
             {
                 return (normalizedParent, false);
             }
