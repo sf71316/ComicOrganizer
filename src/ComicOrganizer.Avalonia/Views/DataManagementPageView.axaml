@@ -9,8 +9,8 @@
     <ResourceDictionary>
       <ResourceDictionary.ThemeDictionaries>
         <ResourceDictionary x:Key="Light">
-          <SolidColorBrush x:Key="DmTabBodyBg" Color="#F1F5FA" />
-          <SolidColorBrush x:Key="DmTabBorder" Color="#CBD5E1" />
+          <SolidColorBrush x:Key="DmTabBodyBg" Color="#F2E9D2" />
+          <SolidColorBrush x:Key="DmTabBorder" Color="#D6C9AD" />
         </ResourceDictionary>
         <ResourceDictionary x:Key="Dark">
           <SolidColorBrush x:Key="DmTabBodyBg" Color="#141924" />

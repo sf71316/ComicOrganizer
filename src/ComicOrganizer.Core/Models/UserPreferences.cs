@@ -9,6 +9,9 @@ public class UserPreferences
     /// <summary>主題：Light / Dark / System。</summary>
     public AppTheme Theme { get; set; } = AppTheme.System;
 
+    /// <summary>主題強調色名稱（對應蔚藍 Blue、暖沙棕灰 Sand 等選項，預設 "Blue"）。</summary>
+    public string AccentColor { get; set; } = "Blue";
+
     /// <summary>UI 語言代碼。例："zh-TW" / "en-US"。</summary>
     public string Language { get; set; } = "zh-TW";
 

@@ -28,11 +28,11 @@
           <SolidColorBrush x:Key="DrawerContentBg" Color="#FF121823" />
         </ResourceDictionary>
         <ResourceDictionary x:Key="Light">
-          <SolidColorBrush x:Key="ReaderTitleBg" Color="#FFD3DCE9" />
-          <SolidColorBrush x:Key="ReaderOuterBorder" Color="#FFAEBBD0" />
-          <SolidColorBrush x:Key="ReaderHudBg" Color="#F5F4F7FC" />
-          <SolidColorBrush x:Key="ReaderHudBorder" Color="#FFCBD5E1" />
-          <SolidColorBrush x:Key="DrawerContentBg" Color="#FFEDF2F9" />
+          <SolidColorBrush x:Key="ReaderTitleBg" Color="#FFE5DAC0" />
+          <SolidColorBrush x:Key="ReaderOuterBorder" Color="#FFCCBE9F" />
+          <SolidColorBrush x:Key="ReaderHudBg" Color="#F5F6EED9" />
+          <SolidColorBrush x:Key="ReaderHudBorder" Color="#FFD6C9AD" />
+          <SolidColorBrush x:Key="DrawerContentBg" Color="#FFF3EBD6" />
         </ResourceDictionary>
       </ResourceDictionary.ThemeDictionaries>
 

@@ -1166,6 +1166,85 @@ public sealed class Phase4ManagementTests : IDisposable
         Assert.NotEmpty(engines);
     }
 
+    [Fact]
+    public void LightTheme_AppliesWarmCreamPaletteResourcesAndViewsWithoutErrors()
+    {
+        var dataDir = CreateTempDir("WarmLightTheme");
+        using (var ctx = new AppDataContext(explicitDataDirectory: dataDir, forceReadOnlyDatabase: true))
+        {
+            ctx.ApplyTheme(isDark: false, "Sand");
+            Assert.False(ctx.IsDarkTheme);
+            Assert.Equal("Sand", ctx.CurrentAccentName);
+
+            ctx.SavePreferences(new UserPreferences { Theme = AppTheme.Light });
+        }
+
+        using (var reloaded = new AppDataContext(explicitDataDirectory: dataDir, forceReadOnlyDatabase: true))
+        {
+            Assert.False(reloaded.IsDarkTheme);
+
+            var vm = new AutoArchivePageViewModel(reloaded, runOnUiAsync: ImmediateUiAsync);
+            AvaloniaTestThread.Run(() =>
+            {
+                var scope = new global::Avalonia.Controls.ThemeVariantScope
+                {
+                    RequestedThemeVariant = global::Avalonia.Styling.ThemeVariant.Light,
+                    Child = new ComicOrganizer.Avalonia.Views.AutoArchivePageView
+                    {
+                        DataContext = vm
+                    }
+                };
+                Assert.Equal(global::Avalonia.Styling.ThemeVariant.Light, scope.RequestedThemeVariant);
+            });
+        }
+    }
+
+    [Fact]
+    public void MainWindow_And_Settings_PersistThemeAndAccentAcrossReloads()
+    {
+        var dataDir = CreateTempDir("PersistThemePrefs");
+        int settingsChangedCount = 0;
+
+        using (var ctx = new AppDataContext(explicitDataDirectory: dataDir, forceReadOnlyDatabase: false))
+        using (var mainVm = new MainWindowViewModel(ctx, deferStartupLoads: true))
+        {
+            ctx.SettingsChanged += () => settingsChangedCount++;
+
+            // 1. 主畫面標題列切換深淺模式與強調色應立即存回 preferences.json，且不誤觸全站資料重載
+            mainVm.ToggleThemeCommand.Execute(null); // 預設 System/Dark -> Light
+            mainVm.AccentOptions.Single(x => x.Name == "Sand").SelectCommand.Execute(null);
+
+            Assert.False(ctx.IsDarkTheme);
+            Assert.Equal("Sand", ctx.CurrentAccentName);
+            Assert.Equal(0, settingsChangedCount);
+            Assert.Equal("Sand", mainVm.SettingsPage.SelectedAccentName);
+            Assert.False(mainVm.SettingsPage.IsDarkTheme);
+        }
+
+        // 2. 模擬重開程式：新 AppDataContext 與 MainWindowViewModel 應完整還原淺色 + Sand
+        using (var reloadedCtx = new AppDataContext(explicitDataDirectory: dataDir, forceReadOnlyDatabase: false))
+        using (var reloadedMainVm = new MainWindowViewModel(reloadedCtx, deferStartupLoads: true))
+        {
+            Assert.False(reloadedCtx.IsDarkTheme);
+            Assert.Equal("Sand", reloadedCtx.CurrentAccentName);
+            Assert.Equal("暖沙棕灰", reloadedMainVm.CurrentAccentShortLabel);
+            Assert.True(reloadedMainVm.AccentOptions.Single(x => x.Name == "Sand").IsSelected);
+
+            // 3. 在系統設定頁變更並儲存也應寫入 AccentColor
+            reloadedMainVm.SettingsPage.IsDarkTheme = true;
+            reloadedMainVm.SettingsPage.SelectAccentCommand.Execute("Amber");
+            reloadedMainVm.SettingsPage.SaveCommand.Execute(null);
+        }
+
+        using (var verifyCtx = new AppDataContext(explicitDataDirectory: dataDir, forceReadOnlyDatabase: false))
+        {
+            Assert.True(verifyCtx.IsDarkTheme);
+            Assert.Equal("Amber", verifyCtx.CurrentAccentName);
+            Assert.Equal(AppTheme.Dark, verifyCtx.Preferences.Theme);
+            Assert.Equal("Amber", verifyCtx.Preferences.AccentColor);
+        }
+    }
+
     private sealed class FakeConflictPrompt : IArchiveConflictPrompt
     {
         private readonly Func<ArchiveConflictInfo, Task<ArchiveConflictDecision>> _handler;

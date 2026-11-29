@@ -1,5 +1,6 @@
 <Application xmlns="https://github.com/avaloniaui"
              xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+             xmlns:sys="clr-namespace:System;assembly=System.Runtime"
              xmlns:local="using:ComicOrganizer.Avalonia"
              xmlns:suki="https://github.com/kikipoulet/SukiUI"
              x:Class="ComicOrganizer.Avalonia.App"
@@ -14,17 +15,56 @@
       <FontFamily x:Key="AppFontFamily">Microsoft JhengHei UI, Noto Sans TC, Segoe UI</FontFamily>
       <ResourceDictionary.ThemeDictionaries>
         <ResourceDictionary x:Key="Dark">
-          <!-- 方案 A：冷炭藍灰外框標題列，與內部半透明 GlassCard 拉開明確層次 -->
+          <!-- 方案 A：冷炭藍灰外框標題列，與內部半透明 GlassCard 拉開明確層次；主畫布與側欄保持原廠深色玻璃 -->
+          <sys:Double x:Key="GlassOpacity">0.18</sys:Double>
+          <SolidColorBrush x:Key="WindowMainCanvasBg" Color="#00000000" />
+          <SolidColorBrush x:Key="WindowContentAreaBg" Color="#00000000" />
+          <SolidColorBrush x:Key="WindowSideMenuBg" Color="#49AAAAAA" />
           <SolidColorBrush x:Key="WindowChromeTitleBg" Color="#FF111827" />
           <SolidColorBrush x:Key="WindowChromeOuterBorder" Color="#FF334155" />
           <SolidColorBrush x:Key="WindowChromeTitleControlBg" Color="#12FFFFFF" />
           <SolidColorBrush x:Key="WindowChromeTitleControlBorder" Color="#26FFFFFF" />
         </ResourceDictionary>
         <ResourceDictionary x:Key="Light">
-          <SolidColorBrush x:Key="WindowChromeTitleBg" Color="#FFDCE4F0" />
-          <SolidColorBrush x:Key="WindowChromeOuterBorder" Color="#FFB4C1D4" />
-          <SolidColorBrush x:Key="WindowChromeTitleControlBg" Color="#B8FFFFFF" />
-          <SolidColorBrush x:Key="WindowChromeTitleControlBorder" Color="#FFB7C4D6" />
+          <!-- 柔暖象牙乳白主題（偏黃奶霜色階，含標題列、左側選單、中間主畫布與卡片層次；不影響深色模式） -->
+          <SolidColorBrush x:Key="WindowMainCanvasBg" Color="#FFF7F1E4" />
+          <SolidColorBrush x:Key="WindowContentAreaBg" Color="#FFF7F1E4" />
+          <SolidColorBrush x:Key="WindowSideMenuBg" Color="#FFF0E7CE" />
+          <SolidColorBrush x:Key="WindowChromeTitleBg" Color="#FFE7DCBF" />
+          <SolidColorBrush x:Key="WindowChromeOuterBorder" Color="#FFD0C2A3" />
+          <SolidColorBrush x:Key="WindowChromeTitleControlBg" Color="#D8FCF7EA" />
+          <SolidColorBrush x:Key="WindowChromeTitleControlBorder" Color="#FFD1C3A5" />
+
+          <!-- 覆寫 SukiUI 淺色卡片／表面／彈窗底色（型別需為 Color / Double 以匹配 SukiUI 7） -->
+          <sys:Double x:Key="GlassOpacity">0.96</sys:Double>
+          <Color x:Key="SukiCardBackground">#FFEDE3CA</Color>
+          <Color x:Key="SukiGlassCardBackground">#FFEDE3CA</Color>
+          <Color x:Key="SukiGlassCardOpaqueBackground">#FFEDE3CA</Color>
+          <Color x:Key="SukiStrongBackground">#FFE6DAC0</Color>
+          <Color x:Key="SukiPopupBackground">#FFFAF5E8</Color>
+          <Color x:Key="SukiControlTouchBackground">#FFFAF5E8</Color>
+
+          <!-- 暖沙棕灰邊框與柔暖陰影 -->
+          <Color x:Key="SukiBorderBrush">#FFD5C7AA</Color>
+          <Color x:Key="SukiLightBorderBrush">#FFE0D4B9</Color>
+          <Color x:Key="SukiMediumBorderBrush">#FFCABBA0</Color>
+          <Color x:Key="SukiControlBorderBrush">#FFC4B494</Color>
+          <Color x:Key="SukiMenuBorderBrush">#FFCABBA0</Color>
+          <Color x:Key="GlassBorderBrush">#FFD2C4A6</Color>
+          <BoxShadows x:Key="SukiLowShadow">0 0 4 #FFE2D6BC</BoxShadows>
+          <BoxShadows x:Key="SukiPopupShadow">1 2 10 #335C4F3D</BoxShadows>
+          <BoxShadows x:Key="SukiBigPopupShadow">1 4 17 #445C4F3D</BoxShadows>
+          <BoxShadows x:Key="SukiSmallPopupShadow">0 2 6 #285C4F3D</BoxShadows>
+          <LinearGradientBrush x:Key="PopupGradientBrush" StartPoint="0%,0%" EndPoint="100%,100%">
+            <GradientStop Offset="0" Color="#FFFDF7E9" />
+            <GradientStop Offset="1" Color="#FFF2E8D0" />
+          </LinearGradientBrush>
+
+          <!-- 暖炭棕文字色階 -->
+          <Color x:Key="SukiText">#FF2C261E</Color>
+          <Color x:Key="SukiLowText">#FF5B5243</Color>
+          <Color x:Key="SukiMuteText">#FF837763</Color>
+          <Color x:Key="SukiDisabledText">#FFB0A592</Color>
         </ResourceDictionary>
       </ResourceDictionary.ThemeDictionaries>
     </ResourceDictionary>
@@ -43,7 +83,14 @@
       <Setter Property="BorderBrush" Value="{DynamicResource WindowChromeOuterBorder}" />
       <Setter Property="BorderThickness" Value="1" />
     </Style>
-    <!-- 標題列背景獨立為冷炭藍灰（覆蓋 GlassCard 預設 GlassOpacity，不影響頁面內卡片） -->
+    <!-- 淺色主題下強制左側選單玻璃底板與頁面卡片呈現溫潤乳白偏黃（.GlassCardBorderPartCard 比照標題列寫法） -->
+    <Style Selector="suki|SukiSideMenu /template/ suki|GlassCard#Glass">
+      <Setter Property="Background" Value="{DynamicResource WindowSideMenuBg}" />
+    </Style>
+    <Style Selector="suki|SukiSideMenu /template/ suki|GlassCard#Glass /template/ Border.GlassCardBorderPartCard">
+      <Setter Property="Background" Value="{DynamicResource WindowSideMenuBg}" />
+    </Style>
+    <!-- 標題列背景獨立（覆蓋 GlassCard 預設 GlassOpacity，不影響頁面內卡片） -->
     <Style Selector="suki|SukiWindow /template/ suki|GlassCard#PART_TitleBarBackground /template/ Border.GlassCardBorderPartCard">
       <Setter Property="Background" Value="{DynamicResource WindowChromeTitleBg}" />
       <Setter Property="Opacity" Value="1" />

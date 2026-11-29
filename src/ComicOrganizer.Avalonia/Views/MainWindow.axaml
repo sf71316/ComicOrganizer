@@ -185,6 +185,7 @@
   </suki:SukiWindow.Hosts>
 
   <suki:SukiSideMenu x:Name="MainSideMenu"
+                     Background="{DynamicResource WindowMainCanvasBg}"
                      IsMenuExpanded="{Binding IsSideMenuExpanded, Mode=TwoWay}"
                      OpenPaneLength="236"
                      SidebarToggleEnabled="True"
@@ -195,7 +196,7 @@
 
     <!-- 保留頁面 ＋ 右側全域共用「📌 待挑書籃」抽屜 -->
     <suki:SukiSideMenu.Content>
-      <Grid ColumnDefinitions="*,Auto">
+      <Grid ColumnDefinitions="*,Auto" Background="{DynamicResource WindowContentAreaBg}">
         <controls:KeepAlivePageHost Grid.Column="0" x:Name="PageHost" />
 
         <suki:GlassCard Grid.Column="1"

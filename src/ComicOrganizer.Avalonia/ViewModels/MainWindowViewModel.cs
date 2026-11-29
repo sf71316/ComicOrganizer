@@ -165,7 +165,7 @@ public sealed partial class MainWindowViewModel : ViewModelBase, IDisposable
     [RelayCommand]
     private void ToggleTheme()
     {
-        _dataContext.ApplyTheme(!_dataContext.IsDarkTheme, _dataContext.CurrentAccentName);
+        _dataContext.ApplyAndSaveTheme(!_dataContext.IsDarkTheme, _dataContext.CurrentAccentName);
     }
 
     [RelayCommand]
@@ -176,7 +176,7 @@ public sealed partial class MainWindowViewModel : ViewModelBase, IDisposable
             return;
         }
 
-        _dataContext.ApplyTheme(_dataContext.IsDarkTheme, accentName);
+        _dataContext.ApplyAndSaveTheme(_dataContext.IsDarkTheme, accentName);
     }
 
     partial void OnGlobalSearchTextChanged(string value)

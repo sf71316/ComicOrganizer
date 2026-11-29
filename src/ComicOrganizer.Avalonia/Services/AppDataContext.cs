@@ -64,7 +64,7 @@ public sealed class AppDataContext : IDisposable
         Preferences = _preferencesManager.Load();
 
         IsDarkTheme = ResolveInitialDarkTheme(Preferences.Theme);
-        CurrentAccentName = AccentNames[0];
+        CurrentAccentName = NormalizeAccentName(Preferences.AccentColor);
 
         _metaStore = new Lazy<IAssetMetaStore>(CreateMetaStore);
         _thumbStore = new Lazy<IThumbStore>(() => new FileSystemThumbStore(Path.Combine(DataDirectory, "thumbs")));
@@ -196,6 +196,24 @@ public sealed class AppDataContext : IDisposable
         ThemeChanged?.Invoke();
     }
 
+    /// <summary>
+    /// 套用深淺主題與強調色，並於非唯讀模式下立即保存至 preferences.json（不觸發全站頁面資料重載）。
+    /// </summary>
+    public void ApplyAndSaveTheme(bool isDark, string accentName)
+    {
+        ApplyTheme(isDark, accentName);
+
+        if (IsReadOnlyDatabase)
+        {
+            return;
+        }
+
+        Preferences.Theme = IsDarkTheme ? AppTheme.Dark : AppTheme.Light;
+        Preferences.AccentColor = CurrentAccentName;
+        Directory.CreateDirectory(DataDirectory);
+        _preferencesManager.Save(Preferences);
+    }
+
     public void SaveConfig(AppConfig config)
     {
         ArgumentNullException.ThrowIfNull(config);
@@ -296,7 +314,8 @@ public sealed class AppDataContext : IDisposable
         Config = _configManager.Load();
         Preferences = _preferencesManager.Load();
         var isDark = ResolveInitialDarkTheme(Preferences.Theme);
-        ApplyTheme(isDark, CurrentAccentName);
+        var accent = NormalizeAccentName(Preferences.AccentColor);
+        ApplyTheme(isDark, accent);
         SettingsChanged?.Invoke();
     }
 

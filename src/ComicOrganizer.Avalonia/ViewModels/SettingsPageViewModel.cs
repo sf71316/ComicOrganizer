@@ -728,6 +728,7 @@ public sealed partial class SettingsPageViewModel : ViewModelBase
 
             // 組 1：外觀與介面
             updatedPrefs.Theme = IsDarkTheme ? AppTheme.Dark : AppTheme.Light;
+            updatedPrefs.AccentColor = SelectedAccentName;
             updatedPrefs.Language = SelectedLanguageOption?.Value ?? "zh-TW";
             int clampedWheelDip = ScrollWheelStepHelper.ClampStepDip(
                 double.IsNaN(GalleryWheelScrollDip) || double.IsInfinity(GalleryWheelScrollDip)
