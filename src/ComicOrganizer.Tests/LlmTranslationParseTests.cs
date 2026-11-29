@@ -94,4 +94,27 @@ public class LlmTranslationParseTests
     {
         Assert.Equal(expected, LlmTranslationService.BuildOpenAiChatUrl(endpoint));
     }
+
+    [Fact]
+    public async Task AppConfig_DefaultsBlankLlmSettings_And_UnconfiguredServiceReturnsFallbackWithClearError()
+    {
+        var freshConfig = new ComicOrganizer.App.Models.AppConfig();
+        Assert.Equal(string.Empty, freshConfig.TranslationEndpoint);
+        Assert.Equal(string.Empty, freshConfig.TranslationModelName);
+
+        using var http = new System.Net.Http.HttpClient();
+        var svc = new LlmTranslationService(http);
+        Assert.Equal(string.Empty, svc.Endpoint);
+        Assert.Equal(string.Empty, svc.ModelName);
+
+        svc.Configure("https://api.example.com", "demo-model", LlmApiType.OpenAiCompatible);
+        svc.Configure("", "", LlmApiType.OpenAiCompatible);
+        Assert.Equal(string.Empty, svc.Endpoint);
+        Assert.Equal(string.Empty, svc.ModelName);
+
+        var source = new List<string> { "こんにちは", "ありがとう" };
+        var result = await svc.TranslateBatchAsync(source);
+        Assert.Equal(source, result);
+        Assert.False(string.IsNullOrWhiteSpace(svc.LastError));
+    }
 }

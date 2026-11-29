@@ -99,10 +99,10 @@ public class AppConfig
 
     // ===== AI 翻譯服務設定 =====
     /// <summary>AI 翻譯 API 端點</summary>
-    public string TranslationEndpoint { get; set; } = "http://192.168.0.74:1234";
+    public string TranslationEndpoint { get; set; } = string.Empty;
 
     /// <summary>AI 翻譯模型名稱</summary>
-    public string TranslationModelName { get; set; } = "qwen3.6-35b-a3b-mtp";
+    public string TranslationModelName { get; set; } = string.Empty;
 
     /// <summary>AI 翻譯 API 類型 (0 = OpenAiCompatible, 1 = OllamaNative)</summary>
     public int TranslationApiType { get; set; } = 0;

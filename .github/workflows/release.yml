@@ -185,10 +185,10 @@ jobs:
           $ErrorActionPreference = $prevErr
 
           if ($exists) {
-            gh release edit "$tag" --title "ComicOrganizer $tag" --notes-file "$notesPath"
-            gh release upload "$tag" "$zipPath" "$shaPath" --clobber
-          } else {
-            gh release create "$tag" "$zipPath" "$shaPath" `
-              --title "ComicOrganizer $tag" `
-              --notes-file "$notesPath"
+            Write-Host "Deleting existing GitHub Release $tag before recreating..."
+            gh release delete "$tag" --yes
           }
+
+          gh release create "$tag" "$zipPath" "$shaPath" `
+            --title "ComicOrganizer $tag" `
+            --notes-file "$notesPath"

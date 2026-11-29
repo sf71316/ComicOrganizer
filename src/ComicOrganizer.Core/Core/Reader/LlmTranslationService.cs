@@ -18,8 +18,8 @@ public enum LlmApiType
 public class LlmTranslationService : ITranslationService
 {
     private readonly HttpClient _httpClient;
-    private string _endpoint = "http://192.168.0.74:1234";
-    private string _modelName = "qwen3.6-35b-a3b-mtp";
+    private string _endpoint = string.Empty;
+    private string _modelName = string.Empty;
     private LlmApiType _apiType = LlmApiType.OpenAiCompatible;
     private string? _apiKey;   // 雲端 OpenAI 相容端點的 Bearer 金鑰；null=免認證(本地端)
 
@@ -45,14 +45,8 @@ public class LlmTranslationService : ITranslationService
 
     public void Configure(string endpoint, string modelName, LlmApiType apiType, string? apiKey = null)
     {
-        if (!string.IsNullOrEmpty(endpoint))
-        {
-            _endpoint = endpoint.TrimEnd('/');
-        }
-        if (!string.IsNullOrEmpty(modelName))
-        {
-            _modelName = modelName;
-        }
+        _endpoint = string.IsNullOrWhiteSpace(endpoint) ? string.Empty : endpoint.Trim().TrimEnd('/');
+        _modelName = string.IsNullOrWhiteSpace(modelName) ? string.Empty : modelName.Trim();
         _apiType = apiType;
         _apiKey = string.IsNullOrWhiteSpace(apiKey) ? null : apiKey.Trim();
     }
@@ -66,6 +60,12 @@ public class LlmTranslationService : ITranslationService
         LastError = null;
         if (texts == null || texts.Count == 0)
             return new List<string>();
+
+        if (string.IsNullOrWhiteSpace(_endpoint) || string.IsNullOrWhiteSpace(_modelName))
+        {
+            LastError = "尚未設定 LLM API 端點 URL 或模型名稱，請先至「系統設定 → 內建閱讀器與翻譯」完成設定。";
+            return new List<string>(texts);
+        }
 
         var systemPrompt = "You are a Japanese-to-Traditional-Chinese translator for manga speech bubbles. Translate each element in the input JSON array to Traditional Chinese. " +
             "IMPORTANT: Return an empty string \"\" for ANY of the following: " +

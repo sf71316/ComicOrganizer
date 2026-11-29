@@ -538,7 +538,7 @@
               <StackPanel Grid.Column="0" Spacing="6">
                 <TextBlock Text="LLM 模型名稱" Classes="field-label" />
                 <TextBox Text="{Binding TranslationModelName}"
-                         PlaceholderText="例如：qwen3.6-35b-a3b-mtp / gpt-4o-mini" />
+                         PlaceholderText="例如：gpt-4o-mini / qwen2.5-7b-instruct" />
               </StackPanel>
 
               <StackPanel Grid.Column="2" Spacing="6">
