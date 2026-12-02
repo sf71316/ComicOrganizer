@@ -1,0 +1,366 @@
+<suki:SukiWindow xmlns="https://github.com/avaloniaui"
+                 xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                 xmlns:suki="https://github.com/kikipoulet/SukiUI"
+                 xmlns:vm="using:ComicOrganizer.Avalonia.ViewModels"
+                 x:Class="ComicOrganizer.Avalonia.Views.QuickSearchWindow"
+                 x:DataType="vm:QuickSearchViewModel"
+                 Title="ComicOrganizer 快速搜尋"
+                 Icon="avares://ComicOrganizer.Avalonia/Assets/app.ico"
+                 Width="780"
+                 Height="600"
+                 MinWidth="600"
+                 MinHeight="460"
+                 WindowStartupLocation="CenterScreen"
+                 IsTitleBarVisible="True"
+                 ShowInTaskbar="True"
+                 BackgroundStyle="GradientSoft">
+
+  <suki:SukiWindow.Styles>
+    <Style Selector="Button.qs-icon-btn">
+      <Setter Property="Width" Value="30" />
+      <Setter Property="Height" Value="28" />
+      <Setter Property="Padding" Value="0" />
+      <Setter Property="MinWidth" Value="0" />
+      <Setter Property="CornerRadius" Value="7" />
+    </Style>
+    <Style Selector="ToggleButton.qs-icon-btn">
+      <Setter Property="Width" Value="30" />
+      <Setter Property="Height" Value="28" />
+      <Setter Property="Padding" Value="0" />
+      <Setter Property="MinWidth" Value="0" />
+      <Setter Property="CornerRadius" Value="7" />
+    </Style>
+    <Style Selector="PathIcon.qs-svg">
+      <Setter Property="Width" Value="15" />
+      <Setter Property="Height" Value="15" />
+    </Style>
+    <Style Selector="Border.qs-item-card">
+      <Setter Property="Background" Value="{DynamicResource SukiCardBackground}" />
+      <Setter Property="BorderBrush" Value="{DynamicResource SukiBorderBrush}" />
+      <Setter Property="BorderThickness" Value="1" />
+      <Setter Property="CornerRadius" Value="10" />
+      <Setter Property="Cursor" Value="Hand" />
+    </Style>
+    <Style Selector="Border.qs-item-card:pointerover">
+      <Setter Property="BorderBrush" Value="{DynamicResource SukiPrimaryColor}" />
+    </Style>
+  </suki:SukiWindow.Styles>
+
+  <suki:SukiWindow.RightWindowTitleBarControls>
+    <StackPanel Orientation="Horizontal" Spacing="4" VerticalAlignment="Center" Margin="0,0,6,0">
+      <!-- 列表檢視（純圖示 + ToolTip） -->
+      <ToggleButton Classes="qs-icon-btn"
+                    IsChecked="{Binding IsListView, Mode=OneWay}"
+                    Command="{Binding SwitchToListViewCommand}"
+                    ToolTip.Tip="列表檢視">
+        <PathIcon Classes="qs-svg"
+                  Data="M4,5 L7,5 L7,8 L4,8 Z M9,5.6 L20,5.6 L20,7.4 L9,7.4 Z M4,10.5 L7,10.5 L7,13.5 L4,13.5 Z M9,11.1 L20,11.1 L20,12.9 L9,12.9 Z M4,16 L7,16 L7,19 L4,19 Z M9,16.6 L20,16.6 L20,18.4 L9,18.4 Z" />
+      </ToggleButton>
+
+      <!-- 縮圖檢視（純圖示 + ToolTip） -->
+      <ToggleButton Classes="qs-icon-btn"
+                    IsChecked="{Binding IsGridView, Mode=OneWay}"
+                    Command="{Binding SwitchToGridViewCommand}"
+                    ToolTip.Tip="縮圖檢視">
+        <PathIcon Classes="qs-svg"
+                  Data="M4,4 L11,4 L11,11 L4,11 Z M13,4 L20,4 L20,11 L13,11 Z M4,13 L11,13 L11,20 L4,20 Z M13,13 L20,13 L20,20 L13,20 Z" />
+      </ToggleButton>
+    </StackPanel>
+  </suki:SukiWindow.RightWindowTitleBarControls>
+
+  <Grid RowDefinitions="Auto,*,Auto" Margin="14,8,14,10" RowSpacing="10">
+    <!-- 頂部搜尋與圖片貼上列 -->
+    <suki:GlassCard Grid.Row="0" CornerRadius="12" Padding="12">
+      <StackPanel Spacing="8">
+        <Grid ColumnDefinitions="*,Auto,Auto" ColumnSpacing="8">
+          <TextBox x:Name="SearchInputBox"
+                   Grid.Column="0"
+                   Text="{Binding QueryText, Mode=TwoWay}"
+                   PlaceholderText="輸入書名、作者、標籤或 DSL（如 artist:xxx / tag:女僕）… 亦可按 Ctrl+V 貼圖或拖放圖檔"
+                   FontSize="13.5"
+                   VerticalContentAlignment="Center" />
+
+          <Button Grid.Column="1"
+                  Classes="Flat"
+                  Padding="12,7"
+                  Click="OnPasteClipboardImageClick"
+                  ToolTip.Tip="直接從系統剪貼簿讀取截圖或複製的圖片檔案 (Ctrl+V)">
+            <TextBlock Text="📋 貼上圖片" FontSize="12.5" FontWeight="SemiBold" />
+          </Button>
+
+          <Button Grid.Column="2"
+                  Classes="Outlined"
+                  Padding="10,7"
+                  Click="OnPickImageFileClick"
+                  ToolTip.Tip="選擇本機圖片檔案進行圖搜漫反查">
+            <TextBlock Text="📷 選圖" FontSize="12.5" />
+          </Button>
+        </Grid>
+
+        <!-- 圖片反查預覽列 -->
+        <Border IsVisible="{Binding IsImageSearchMode}"
+                CornerRadius="9"
+                Padding="8"
+                Background="{DynamicResource SukiPrimaryColor10}"
+                BorderBrush="{DynamicResource SukiPrimaryColor25}"
+                BorderThickness="1">
+          <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="10">
+            <Border Grid.Column="0"
+                    Width="44"
+                    Height="44"
+                    CornerRadius="6"
+                    ClipToBounds="True"
+                    Background="#22000000">
+              <Image Source="{Binding QueryImagePreview}"
+                     Stretch="UniformToFill" />
+            </Border>
+
+            <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="2">
+              <TextBlock Text="{Binding QueryImageSourceLabel, StringFormat='圖片反查：{0}'}"
+                         FontSize="12.5"
+                         FontWeight="SemiBold"
+                         TextTrimming="CharacterEllipsis" />
+              <TextBlock Text="已比對分鏡／整頁／畫風索引 · 視窗隱藏或閒置 60 秒後自動釋放 GPU 記憶體"
+                         FontSize="11"
+                         Opacity="0.75" />
+            </StackPanel>
+
+            <Button Grid.Column="2"
+                    Classes="Basic"
+                    Padding="8,4"
+                    VerticalAlignment="Center"
+                    Command="{Binding ExitImageSearchModeCommand}">
+              <TextBlock Text="✕ 切回文字" FontSize="11.5" />
+            </Button>
+          </Grid>
+        </Border>
+
+        <!-- 狀態與筆數列 -->
+        <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10">
+          <TextBlock Grid.Column="0"
+                     Text="{Binding ResultCountText}"
+                     FontSize="12"
+                     Opacity="0.82"
+                     VerticalAlignment="Center" />
+          <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+            <Button Classes="Basic"
+                    Padding="6,2"
+                    IsVisible="{Binding HasQueryText}"
+                    Command="{Binding ClearQueryTextCommand}">
+              <TextBlock Text="清除關鍵字" FontSize="11.5" />
+            </Button>
+            <ProgressBar IsIndeterminate="True"
+                         Width="80"
+                         Height="4"
+                         IsVisible="{Binding IsSearching}"
+                         VerticalAlignment="Center" />
+          </StackPanel>
+        </Grid>
+
+        <TextBlock Text="{Binding StatusMessage}"
+                   IsVisible="{Binding HasStatusMessage}"
+                   FontSize="12"
+                   Foreground="{DynamicResource SukiPrimaryColor}"
+                   TextWrapping="Wrap" />
+      </StackPanel>
+    </suki:GlassCard>
+
+    <!-- 搜尋結果區（列表 / 縮圖雙檢視） -->
+    <Grid Grid.Row="1">
+      <Border IsVisible="{Binding !HasResults}"
+              CornerRadius="12"
+              BorderThickness="1"
+              BorderBrush="{DynamicResource SukiBorderBrush}"
+              Padding="24">
+        <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="6">
+          <TextBlock Text="🔍 找不到符合條件的作品"
+                     FontSize="15"
+                     FontWeight="SemiBold"
+                     HorizontalAlignment="Center" />
+          <TextBlock Text="試試輸入書名、作者、中文標籤，或直接按 Ctrl+V／點擊「📋 貼上圖片」反查截圖。"
+                     FontSize="12"
+                     Opacity="0.72"
+                     HorizontalAlignment="Center" />
+        </StackPanel>
+      </Border>
+
+      <!-- 列表模式 -->
+      <ScrollViewer IsVisible="{Binding IsListView}"
+                    HorizontalScrollBarVisibility="Disabled"
+                    VerticalScrollBarVisibility="Auto">
+        <ItemsControl ItemsSource="{Binding Results}" IsVisible="{Binding HasResults}">
+          <ItemsControl.ItemTemplate>
+            <DataTemplate x:DataType="vm:QuickSearchResultItemVm">
+              <Border Classes="qs-item-card"
+                      Margin="0,0,6,8"
+                      Padding="8,7"
+                      PointerReleased="OnResultCardPointerReleased">
+                <Grid ColumnDefinitions="52,*,Auto" ColumnSpacing="12">
+                  <Border Grid.Column="0"
+                          Width="52"
+                          Height="72"
+                          CornerRadius="6"
+                          ClipToBounds="True"
+                          Background="#1A000000">
+                    <Grid>
+                      <Image Source="{Binding CoverBitmap}"
+                             Stretch="UniformToFill"
+                             IsVisible="{Binding CoverBitmap, Converter={x:Static ObjectConverters.IsNotNull}}" />
+                      <TextBlock Text="無圖"
+                                 FontSize="10.5"
+                                 Opacity="0.55"
+                                 HorizontalAlignment="Center"
+                                 VerticalAlignment="Center"
+                                 IsVisible="{Binding CoverBitmap, Converter={x:Static ObjectConverters.IsNull}}" />
+                    </Grid>
+                  </Border>
+
+                  <StackPanel Grid.Column="1" VerticalAlignment="Center" Spacing="3">
+                    <TextBlock Text="{Binding Title}"
+                               FontSize="13"
+                               FontWeight="SemiBold"
+                               TextTrimming="CharacterEllipsis"
+                               ToolTip.Tip="{Binding Path}" />
+
+                    <StackPanel Orientation="Horizontal" Spacing="8">
+                      <TextBlock Text="{Binding SpecsText}" FontSize="11.5" Opacity="0.8" />
+                      <Border IsVisible="{Binding HasSimilarityBadge}"
+                              CornerRadius="999"
+                              Padding="7,1"
+                              Background="#2622C55E">
+                        <TextBlock Text="{Binding SimilarityBadge}"
+                                   FontSize="11"
+                                   FontWeight="SemiBold"
+                                   Foreground="#FF16A34A" />
+                      </Border>
+                      <TextBlock Text="{Binding MatchKindText}"
+                                 IsVisible="{Binding HasMatchKind}"
+                                 FontSize="11"
+                                 Opacity="0.75"
+                                 VerticalAlignment="Center" />
+                    </StackPanel>
+
+                    <TextBlock Text="{Binding TagsSummary}"
+                               IsVisible="{Binding HasTagsSummary}"
+                               FontSize="11"
+                               Opacity="0.65"
+                               TextTrimming="CharacterEllipsis" />
+                  </StackPanel>
+
+                  <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+                    <Button Classes="Outlined"
+                            Padding="8,4"
+                            IsVisible="{Binding HasAuthor}"
+                            Command="{Binding OpenAuthorInGalleryCommand}"
+                            ToolTip.Tip="喚醒主程式並導回該作者畫廊">
+                      <TextBlock Text="🖼 作者畫廊" FontSize="11.5" />
+                    </Button>
+                    <Button Classes="Basic"
+                            Padding="7,4"
+                            Command="{Binding RevealInExplorerCommand}"
+                            ToolTip.Tip="在檔案總管中顯示">
+                      <TextBlock Text="📂" FontSize="12" />
+                    </Button>
+                  </StackPanel>
+                </Grid>
+              </Border>
+            </DataTemplate>
+          </ItemsControl.ItemTemplate>
+        </ItemsControl>
+      </ScrollViewer>
+
+      <!-- 縮圖格狀模式 -->
+      <ScrollViewer IsVisible="{Binding IsGridView}"
+                    HorizontalScrollBarVisibility="Disabled"
+                    VerticalScrollBarVisibility="Auto">
+        <ItemsControl ItemsSource="{Binding Results}" IsVisible="{Binding HasResults}">
+          <ItemsControl.ItemsPanel>
+            <ItemsPanelTemplate>
+              <WrapPanel Orientation="Horizontal" />
+            </ItemsPanelTemplate>
+          </ItemsControl.ItemsPanel>
+          <ItemsControl.ItemTemplate>
+            <DataTemplate x:DataType="vm:QuickSearchResultItemVm">
+              <Border Classes="qs-item-card"
+                      Width="168"
+                      Margin="0,0,10,10"
+                      ClipToBounds="True"
+                      PointerReleased="OnResultCardPointerReleased">
+                <Grid RowDefinitions="194,Auto">
+                  <Border Grid.Row="0" Background="#1A000000" ClipToBounds="True">
+                    <Grid>
+                      <Image Source="{Binding CoverBitmap}"
+                             Stretch="UniformToFill"
+                             IsVisible="{Binding CoverBitmap, Converter={x:Static ObjectConverters.IsNotNull}}" />
+                      <TextBlock Text="無縮圖"
+                                 FontSize="11.5"
+                                 Opacity="0.55"
+                                 HorizontalAlignment="Center"
+                                 VerticalAlignment="Center"
+                                 IsVisible="{Binding CoverBitmap, Converter={x:Static ObjectConverters.IsNull}}" />
+                      <Border HorizontalAlignment="Left"
+                              VerticalAlignment="Top"
+                              Margin="6"
+                              CornerRadius="999"
+                              Padding="7,2"
+                              Background="#CC0F172A"
+                              IsVisible="{Binding HasSimilarityBadge}">
+                        <TextBlock Text="{Binding SimilarityBadge}"
+                                   FontSize="11"
+                                   FontWeight="Bold"
+                                   Foreground="#FF4ADE80" />
+                      </Border>
+                    </Grid>
+                  </Border>
+
+                  <StackPanel Grid.Row="1" Margin="8,7" Spacing="4">
+                    <TextBlock Text="{Binding Title}"
+                               FontSize="12"
+                               FontWeight="SemiBold"
+                               TextTrimming="CharacterEllipsis"
+                               ToolTip.Tip="{Binding Path}" />
+                    <TextBlock Text="{Binding SpecsText}"
+                               FontSize="11"
+                               Opacity="0.72"
+                               TextTrimming="CharacterEllipsis" />
+                    <Grid ColumnDefinitions="*,Auto" ColumnSpacing="4">
+                      <Button Grid.Column="0"
+                              Classes="Outlined"
+                              Padding="6,3"
+                              HorizontalAlignment="Stretch"
+                              HorizontalContentAlignment="Center"
+                              IsEnabled="{Binding HasAuthor}"
+                              Command="{Binding OpenAuthorInGalleryCommand}"
+                              ToolTip.Tip="喚醒主程式並導回該作者畫廊">
+                        <TextBlock Text="🖼 作者畫廊" FontSize="11" />
+                      </Button>
+                      <Button Grid.Column="1"
+                              Classes="Basic"
+                              Padding="6,3"
+                              Command="{Binding RevealInExplorerCommand}"
+                              ToolTip.Tip="在檔案總管中顯示">
+                        <TextBlock Text="📂" FontSize="11.5" />
+                      </Button>
+                    </Grid>
+                  </StackPanel>
+                </Grid>
+              </Border>
+            </DataTemplate>
+          </ItemsControl.ItemTemplate>
+        </ItemsControl>
+      </ScrollViewer>
+    </Grid>
+
+    <!-- 底部狀態列 -->
+    <Grid Grid.Row="2" ColumnDefinitions="*,Auto" Margin="4,0">
+      <TextBlock Grid.Column="0"
+                 Text="💡 單擊作品直接以內建閱讀器開啟 · 按 Esc 隱藏視窗 · 可直接拖放圖片進行圖搜漫"
+                 FontSize="11.5"
+                 Opacity="0.72" />
+      <TextBlock Grid.Column="1"
+                 Text="{Binding VramStatusText}"
+                 FontSize="11.5"
+                 Opacity="0.72" />
+    </Grid>
+  </Grid>
+</suki:SukiWindow>

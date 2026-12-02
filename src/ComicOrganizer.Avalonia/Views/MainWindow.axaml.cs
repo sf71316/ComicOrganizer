@@ -8,19 +8,50 @@ namespace ComicOrganizer.Avalonia.Views;
 public partial class MainWindow : SukiWindow
 {
     private MainWindowViewModel? _boundViewModel;
+    private bool _allowFinalClose;
+
+    public bool IsClosed { get; private set; }
+
+    /// <summary>當啟用系統匣常駐且勾選關閉時縮至系統匣，回傳 true 以改為隱藏而不結束程序。</summary>
+    internal Func<bool>? ShouldMinimizeToTrayOnClose { get; set; }
 
     public MainWindow()
     {
         InitializeComponent();
         DataContextChanged += OnMainDataContextChanged;
         Opened += OnWindowOpened;
-        Closed += (_, _) => DetachViewModel();
+        Closed += (_, _) =>
+        {
+            IsClosed = true;
+            DetachViewModel();
+        };
 
         // 封面依顯示大小解碼需要知道螢幕縮放比例；視窗移到不同縮放的螢幕時再回報一次
         ScalingChanged += (_, _) => ReportDisplayScale();
 
         // 保留頁面：選取項目改變時切換 PageHost 顯示的頁面（不再由 SukiSideMenu 重建 View）
         MainSideMenu.SelectionChanged += (_, _) => SyncPageHost();
+    }
+
+    public void ForceCloseForShutdown()
+    {
+        _allowFinalClose = true;
+        Close();
+    }
+
+    protected override void OnClosing(WindowClosingEventArgs e)
+    {
+        base.OnClosing(e);
+        // SukiWindow 自訂標題列關閉鈕內部直接呼叫 Close()（e.IsProgrammatic == true），
+        // 因此僅在明確結束程式或系統關機時放行，其餘依設定縮小至系統匣。
+        if (!_allowFinalClose
+            && e.CloseReason != WindowCloseReason.ApplicationShutdown
+            && e.CloseReason != WindowCloseReason.OSShutdown
+            && ShouldMinimizeToTrayOnClose?.Invoke() == true)
+        {
+            e.Cancel = true;
+            Hide();
+        }
     }
 
     /// <summary>依目前選取的選單項目，讓 PageHost 顯示對應頁面。</summary>

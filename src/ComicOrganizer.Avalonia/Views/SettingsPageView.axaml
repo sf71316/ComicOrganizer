@@ -193,6 +193,41 @@
                            Text="{Binding GalleryWheelScrollDip, StringFormat='{}{0:F0} DIP'}" />
               </Grid>
             </Grid>
+
+            <Border Classes="section-divider" />
+
+            <!-- 系統匣常駐與 Windows 開機自動啟動 -->
+            <Grid ColumnDefinitions="*,Auto" VerticalAlignment="Center">
+              <StackPanel Grid.Column="0" Spacing="2" Margin="0,0,16,0">
+                <TextBlock Text="啟用工作列系統匣常駐與快速搜尋" Classes="field-label" />
+                <TextBlock Text="於右下角工作列常駐圖示，左鍵雙擊即可彈出快速搜尋窗（支援關鍵字與剪貼簿貼圖反查）"
+                           Classes="field-hint"
+                           TextWrapping="Wrap" />
+              </StackPanel>
+              <ToggleSwitch Grid.Column="1" IsChecked="{Binding EnableTrayResident, Mode=TwoWay}" />
+            </Grid>
+
+            <Grid ColumnDefinitions="*,Auto" VerticalAlignment="Center">
+              <StackPanel Grid.Column="0" Spacing="2" Margin="0,0,16,0">
+                <TextBlock Text="隨 Windows 開機自動啟動至系統匣" Classes="field-label" />
+                <TextBlock Text="開機後以 --tray 靜默常駐（不預載主視窗、維持低記憶體與 0 VRAM），自動啟用系統匣圖示"
+                           Classes="field-hint"
+                           TextWrapping="Wrap" />
+              </StackPanel>
+              <ToggleSwitch Grid.Column="1" IsChecked="{Binding StartWithWindows, Mode=TwoWay}" />
+            </Grid>
+
+            <Grid ColumnDefinitions="*,Auto" VerticalAlignment="Center">
+              <StackPanel Grid.Column="0" Spacing="2" Margin="0,0,16,0">
+                <TextBlock Text="關閉主視窗時縮小至系統匣" Classes="field-label" />
+                <TextBlock Text="啟用系統匣常駐時，按右上角 ✕ 縮至背景常駐；完全退出請由系統匣右鍵選單點選「結束」"
+                           Classes="field-hint"
+                           TextWrapping="Wrap" />
+              </StackPanel>
+              <ToggleSwitch Grid.Column="1"
+                            IsEnabled="{Binding EnableTrayResident}"
+                            IsChecked="{Binding MinimizeToTrayOnClose, Mode=TwoWay}" />
+            </Grid>
           </StackPanel>
         </suki:GlassCard>
 

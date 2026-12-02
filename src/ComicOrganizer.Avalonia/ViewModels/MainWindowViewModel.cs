@@ -212,6 +212,11 @@ public sealed partial class MainWindowViewModel : ViewModelBase, IDisposable
         NavigateToPageRequested?.Invoke(GalleryPage);
     }
 
+    internal void OpenGalleryDslFromExternal(string dsl)
+    {
+        OnExternalOpenGalleryDslRequested(dsl);
+    }
+
     private void OnExternalOpenGalleryDslRequested(string dsl)
     {
         if (_disposed || string.IsNullOrWhiteSpace(dsl))

@@ -259,6 +259,23 @@ public sealed partial class SettingsPageViewModel : ViewModelBase
     [ObservableProperty]
     private double _galleryWheelScrollDip = ScrollWheelStepHelper.DefaultWheelScrollDip;
 
+    [ObservableProperty]
+    private bool _enableTrayResident;
+
+    [ObservableProperty]
+    private bool _startWithWindows;
+
+    [ObservableProperty]
+    private bool _minimizeToTrayOnClose = true;
+
+    partial void OnStartWithWindowsChanged(bool value)
+    {
+        if (value && !EnableTrayResident)
+        {
+            EnableTrayResident = true;
+        }
+    }
+
     // ── 組 2：路徑與共用資料目錄 ────────────────────────────────────────
 
     [ObservableProperty]
@@ -768,6 +785,20 @@ public sealed partial class SettingsPageViewModel : ViewModelBase
                     : (int)Math.Round(GalleryWheelScrollDip));
             updatedPrefs.GalleryWheelScrollDip = clampedWheelDip;
             GalleryWheelScrollDip = clampedWheelDip;
+            updatedPrefs.EnableTrayResident = EnableTrayResident || StartWithWindows;
+            updatedPrefs.StartWithWindows = StartWithWindows;
+            updatedPrefs.MinimizeToTrayOnClose = MinimizeToTrayOnClose;
+            EnableTrayResident = updatedPrefs.EnableTrayResident;
+
+            if (global::Avalonia.Application.Current != null)
+            {
+                var startupSvc = new WindowsStartupService();
+                if (!startupSvc.TrySetEnabled(updatedPrefs.StartWithWindows, null, out var startupErr)
+                    && !string.IsNullOrWhiteSpace(startupErr))
+                {
+                    _dataContext.TryShowToast("開機自動啟動提示", startupErr, NotificationType.Warning);
+                }
+            }
 
             // 組 2：路徑
             updatedConfig.UnorganizedDirectory = UnorganizedDirectory.Trim();
@@ -874,6 +905,9 @@ public sealed partial class SettingsPageViewModel : ViewModelBase
             UpdateAccentSelection(SelectedAccentName);
             SelectedLanguageOption = FindOption(LanguageOptions, prefs.Language, StringComparer.OrdinalIgnoreCase);
             GalleryWheelScrollDip = ScrollWheelStepHelper.ClampOrDefault(prefs.GalleryWheelScrollDip);
+            EnableTrayResident = prefs.EnableTrayResident || prefs.StartWithWindows;
+            StartWithWindows = prefs.StartWithWindows;
+            MinimizeToTrayOnClose = prefs.MinimizeToTrayOnClose;
 
             // 組 2：路徑
             UnorganizedDirectory = cfg.UnorganizedDirectory ?? string.Empty;

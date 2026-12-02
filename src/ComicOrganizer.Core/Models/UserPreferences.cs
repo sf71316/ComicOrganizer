@@ -80,4 +80,13 @@ public class UserPreferences
 
     /// <summary>畫廊與探索牆滑鼠滾輪每次捲動距離（DIP，預設 200；Avalonia 預設僅約 48 DIP）。</summary>
     public int GalleryWheelScrollDip { get; set; } = 200;
+
+    /// <summary>是否啟用工作列系統匣常駐圖示與雙擊快速搜尋視窗。</summary>
+    public bool EnableTrayResident { get; set; } = false;
+
+    /// <summary>是否隨 Windows 開機自動以 --tray 靜默啟動並常駐系統匣。</summary>
+    public bool StartWithWindows { get; set; } = false;
+
+    /// <summary>啟用系統匣常駐時，按下主視窗右上角關閉按鈕是否改為縮小至系統匣背景常駐。</summary>
+    public bool MinimizeToTrayOnClose { get; set; } = true;
 }
