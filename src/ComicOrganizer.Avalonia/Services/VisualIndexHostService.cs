@@ -35,7 +35,8 @@ public sealed class VisualIndexHostService : IDisposable
         string? rootDirectory,
         IReadOnlyList<string>? specificPaths = null,
         bool rebuild = false,
-        bool enableHeadIndex = false)
+        bool enableHeadIndex = false,
+        bool enableStyleIndex = false)
     {
         if (_disposed) return null;
         if (!await _runGate.WaitAsync(0).ConfigureAwait(false))
@@ -99,6 +100,11 @@ public sealed class VisualIndexHostService : IDisposable
             if (enableHeadIndex)
             {
                 psi.ArgumentList.Add("--enable-head-index");
+            }
+
+            if (enableStyleIndex)
+            {
+                psi.ArgumentList.Add("--enable-style-index");
             }
 
             using var proc = Process.Start(psi);
@@ -266,7 +272,13 @@ public sealed class VisualIndexHostService : IDisposable
             }
 
             bool enableHeadIndex = args.Any(a => string.Equals(a, "--enable-head-index", StringComparison.OrdinalIgnoreCase));
-            var pipeline = new VisualIndexingPipeline(paths, useDirectMl: true, batchSize: 32, enableHeadIndex: enableHeadIndex);
+            bool enableStyleIndex = args.Any(a => string.Equals(a, "--enable-style-index", StringComparison.OrdinalIgnoreCase));
+            var pipeline = new VisualIndexingPipeline(
+                paths,
+                useDirectMl: true,
+                batchSize: 32,
+                enableHeadIndex: enableHeadIndex,
+                enableStyleIndex: enableStyleIndex);
             var stdoutLock = new object();
             var progress = new Progress<VisualIndexProgress>(p =>
             {

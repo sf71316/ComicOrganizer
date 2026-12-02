@@ -18,6 +18,7 @@ public sealed class VisualSearchPaths
     public const string PanelModelFileName = "panel_detector.onnx";
     public const string EmbedModelFileName = "sscd_disc_mixup.onnx";
     public const string HeadModelFileName = "head_detector.onnx";
+    public const string StyleModelFileName = "style_encoder.onnx";
 
     public VisualSearchPaths(string dataDirectory)
     {
@@ -38,8 +39,10 @@ public sealed class VisualSearchPaths
     public string PanelModelPath => Path.Combine(ModelsDirectory, PanelModelFileName);
     public string EmbedModelPath => Path.Combine(ModelsDirectory, EmbedModelFileName);
     public string HeadModelPath => Path.Combine(ModelsDirectory, HeadModelFileName);
+    public string StyleModelPath => Path.Combine(ModelsDirectory, StyleModelFileName);
 
     public string GetShardPath(int shardId) => Path.Combine(ShardsDirectory, $"panels_{shardId:D3}.usearch");
+    public string GetStyleShardPath(int shardId) => Path.Combine(ShardsDirectory, $"style_{shardId:D3}.usearch");
 
     public void EnsureDirectories()
     {
@@ -55,6 +58,12 @@ public sealed class VisualSearchPaths
     public bool IsHeadModelReady()
         => File.Exists(HeadModelPath) && new FileInfo(HeadModelPath).Length > 1024;
 
+    public bool IsStyleModelReady()
+        => File.Exists(StyleModelPath) && new FileInfo(StyleModelPath).Length > 1024;
+
+    public bool HasAnyStyleShard()
+        => Directory.Exists(ShardsDirectory) && Directory.GetFiles(ShardsDirectory, "style_*.usearch").Length > 0;
+
     public IReadOnlyList<VisualModelStatus> GetModelStatuses()
     {
         return
@@ -62,6 +71,7 @@ public sealed class VisualSearchPaths
             BuildStatus("分鏡偵測模型 (YOLO26n)", PanelModelFileName, PanelModelPath, "~9.3 MB", isOptional: false),
             BuildStatus("特徵提取模型 (Meta SSCD)", EmbedModelFileName, EmbedModelPath, "~93.6 MB", isOptional: false),
             BuildStatus("角色頭像偵測模型 (選配 · 方案 B)", HeadModelFileName, HeadModelPath, "~12.0 MB", isOptional: true),
+            BuildStatus("人物畫風模型 (Kaloscope 3.0 · 選配)", StyleModelFileName, StyleModelPath, "~337.5 MB", isOptional: true),
         ];
     }
 
@@ -72,7 +82,8 @@ public sealed class VisualSearchPaths
 
         if (!string.Equals(targetModelFileName, PanelModelFileName, StringComparison.OrdinalIgnoreCase)
             && !string.Equals(targetModelFileName, EmbedModelFileName, StringComparison.OrdinalIgnoreCase)
-            && !string.Equals(targetModelFileName, HeadModelFileName, StringComparison.OrdinalIgnoreCase))
+            && !string.Equals(targetModelFileName, HeadModelFileName, StringComparison.OrdinalIgnoreCase)
+            && !string.Equals(targetModelFileName, StyleModelFileName, StringComparison.OrdinalIgnoreCase))
         {
             throw new ArgumentException($"不支援的模型目標檔名：{targetModelFileName}", nameof(targetModelFileName));
         }

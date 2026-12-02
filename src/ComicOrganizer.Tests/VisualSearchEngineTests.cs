@@ -107,6 +107,8 @@ public sealed class VisualSearchEngineTests : IDisposable
         Assert.True(cfg.VisualSearchEnableMultiCropRerank);
         Assert.False(cfg.VisualSearchEnableHeadIndex);
         Assert.Equal(string.Empty, cfg.VisualSearchHeadModelUrl);
+        Assert.False(cfg.VisualSearchEnableStyleIndex);
+        Assert.Equal(string.Empty, cfg.VisualSearchStyleModelUrl);
     }
 
     [Fact]
@@ -133,16 +135,24 @@ public sealed class VisualSearchEngineTests : IDisposable
         Assert.False(paths.IsHeadModelReady());
 
         var statusesBefore = paths.GetModelStatuses();
-        Assert.Equal(3, statusesBefore.Count);
+        Assert.Equal(4, statusesBefore.Count);
         Assert.False(statusesBefore[0].IsOptional);
         Assert.False(statusesBefore[1].IsOptional);
         Assert.True(statusesBefore[2].IsOptional);
         Assert.False(statusesBefore[2].Exists);
+        Assert.True(statusesBefore[3].IsOptional);
+        Assert.False(statusesBefore[3].Exists);
 
-        // 匯入選配頭像模型
+        // 匯入選配頭像與畫風模型
         paths.ImportLocalModel(fakeHead, VisualSearchPaths.HeadModelFileName);
         Assert.True(paths.IsHeadModelReady());
         Assert.True(paths.GetModelStatuses()[2].Exists);
+
+        var fakeStyle = Path.Combine(srcDir, "s.onnx");
+        File.WriteAllBytes(fakeStyle, payload);
+        paths.ImportLocalModel(fakeStyle, VisualSearchPaths.StyleModelFileName);
+        Assert.True(paths.IsStyleModelReady());
+        Assert.True(paths.GetModelStatuses()[3].Exists);
     }
 
     [Fact]
@@ -357,16 +367,20 @@ public sealed class VisualSearchEngineTests : IDisposable
         mainVm.SettingsPage.VisualSearchAutoIndexAfterArchive = true;
         mainVm.SettingsPage.VisualSearchEnableMultiCropRerank = false;
         mainVm.SettingsPage.VisualSearchEnableHeadIndex = true;
+        mainVm.SettingsPage.VisualSearchEnableStyleIndex = true;
         mainVm.SettingsPage.VisualSearchPanelModelUrl = "https://example.com/panel.onnx";
         mainVm.SettingsPage.VisualSearchHeadModelUrl = "https://example.com/head.onnx";
+        mainVm.SettingsPage.VisualSearchStyleModelUrl = "https://example.com/style.onnx";
         mainVm.SettingsPage.SaveCommand.Execute(null);
 
         Assert.True(ctx.Config.EnableVisualSearch);
         Assert.True(ctx.Config.VisualSearchAutoIndexAfterArchive);
         Assert.False(ctx.Config.VisualSearchEnableMultiCropRerank);
         Assert.True(ctx.Config.VisualSearchEnableHeadIndex);
+        Assert.True(ctx.Config.VisualSearchEnableStyleIndex);
         Assert.Equal("https://example.com/panel.onnx", ctx.Config.VisualSearchPanelModelUrl);
         Assert.Equal("https://example.com/head.onnx", ctx.Config.VisualSearchHeadModelUrl);
+        Assert.Equal("https://example.com/style.onnx", ctx.Config.VisualSearchStyleModelUrl);
         Assert.True(mainVm.IsVisualSearchEnabled);
         Assert.True(mainVm.VisualSearchPage.IsFeatureEnabled);
 
@@ -802,5 +816,223 @@ public sealed class VisualSearchEngineTests : IDisposable
         fallbackHitCard.OpenInGalleryCommand.Execute(null);
         Assert.Equal("artist:\"AuthorA\"", dslEvent);
         Assert.Same(mainVm.GalleryPage, navigatedTarget);
+    }
+
+    [Fact]
+    public async Task StyleIndex_BackfillAndUnifiedSearch_PreservesPanels_AndHandlesMoveDeleteCompact()
+    {
+        var dataDir = Path.Combine(_tempRoot, "style_data");
+        var libDir = Path.Combine(_tempRoot, "style_lib");
+        var work1 = Path.Combine(libDir, "AuthorStyleA", "ComicColor");
+        var work2 = Path.Combine(libDir, "AuthorStyleB", "ComicGray");
+        Directory.CreateDirectory(work1);
+        Directory.CreateDirectory(work2);
+
+        // 兩本漫畫使用明確相異的中間調雙色風格（避開純黑/純白免被自動去邊誤裁）
+        WriteDistinctComicPage(Path.Combine(work1, "01.png"), new SKColor(220, 60, 60), new SKColor(30, 80, 190));
+        WriteDistinctComicPage(Path.Combine(work1, "02.png"), new SKColor(210, 80, 50), new SKColor(40, 70, 180));
+        WriteDistinctComicPage(Path.Combine(work1, "03.png"), new SKColor(230, 70, 70), new SKColor(35, 90, 200));
+
+        WriteDistinctComicPage(Path.Combine(work2, "01.png"), new SKColor(45, 45, 45), new SKColor(200, 200, 200));
+        WriteDistinctComicPage(Path.Combine(work2, "02.png"), new SKColor(55, 55, 55), new SKColor(190, 190, 190));
+        WriteDistinctComicPage(Path.Combine(work2, "03.png"), new SKColor(50, 50, 50), new SKColor(210, 210, 210));
+
+        var paths = new VisualSearchPaths(dataDir);
+
+        // 1. 先建置傳統 SSCD 索引（不含畫風）
+        var panelPipeline = new VisualIndexingPipeline(
+            paths,
+            () => new MockPanelDetector(),
+            () => new DeterministicMockEmbedder(),
+            batchSize: 4,
+            maxVectorsPerShard: 100);
+        var s1 = await panelPipeline.SyncAsync(libDir);
+        Assert.Equal(2, s1.IndexedComics);
+        Assert.Equal(0, s1.StyleBackfilledComics);
+        Assert.False(paths.HasAnyStyleShard());
+
+        // 2. 開啟畫風索引增量補建：確認零重算舊 SSCD，並為每本寫入 Color + Grayscale 共 2 條畫風向量
+        var sscdMockOnBackfill = new DeterministicMockEmbedder();
+        var styleMock = new DeterministicMockEmbedder();
+        var stylePipeline = new VisualIndexingPipeline(
+            paths,
+            () => new MockPanelDetector(),
+            () => sscdMockOnBackfill,
+            batchSize: 4,
+            maxVectorsPerShard: 100,
+            enableStyleIndex: true,
+            styleEmbedderFactory: () => styleMock);
+
+        var s2 = await stylePipeline.SyncAsync(libDir);
+        Assert.Equal(0, s2.IndexedComics);
+        Assert.Equal(2, s2.StyleBackfilledComics);
+        Assert.Equal(0, sscdMockOnBackfill.BatchCallCount);
+        Assert.True(styleMock.BatchCallCount > 0);
+        Assert.True(paths.HasAnyStyleShard());
+
+        using (var db = new VisualIndexDatabase(paths.DatabasePath, readOnly: true))
+        {
+            var ov = db.GetOverview();
+            Assert.Equal(2, ov.MangaCount);
+            Assert.Equal(2, ov.StyleIndexedMangaCount);
+            Assert.Equal(4, ov.StyleVectorCount);
+            Assert.Equal(18, ov.ActiveVectorCount);
+        }
+
+        // 3. 驗證一次搜尋（SearchUnified）同時回傳原頁分鏡與相似畫風結果
+        using (var engine = new VisualSearchEngine(paths, new DeterministicMockEmbedder(), new DeterministicMockEmbedder()))
+        {
+            Assert.True(engine.IsStyleSearchAvailable);
+            using var queryBmp = SKBitmap.Decode(Path.Combine(work1, "01.png"))!;
+            var report = engine.SearchUnified(queryBmp, panelTopK: 5, styleTopK: 5, enableMultiCropRerank: false);
+            Assert.True(report.StyleSearchExecuted);
+            Assert.NotEmpty(report.PanelReport.Hits);
+            Assert.NotEmpty(report.StyleHits);
+            Assert.Equal(work1, report.StyleHits[0].Meta.MangaPath);
+            Assert.True(report.StyleHits[0].Similarity > 0.90f);
+
+            var coverJpeg = VisualSearchEngine.RenderCoverPreviewJpeg(work1);
+            Assert.NotNull(coverJpeg);
+            Assert.True(coverJpeg!.Length > 100);
+        }
+
+        // 4. 驗證搬移零重算、換版觸發重算與 tombstone 壓縮、以及刪除清理
+        var movedWork1 = Path.Combine(libDir, "AuthorMoved", "ComicColor");
+        Directory.CreateDirectory(Path.Combine(libDir, "AuthorMoved"));
+        Directory.Move(work1, movedWork1);
+
+        var sscdOnMove = new DeterministicMockEmbedder();
+        var styleOnMove = new DeterministicMockEmbedder();
+        var movePipeline = new VisualIndexingPipeline(
+            paths,
+            () => new MockPanelDetector(),
+            () => sscdOnMove,
+            batchSize: 4,
+            enableStyleIndex: true,
+            styleEmbedderFactory: () => styleOnMove);
+        var s3 = await movePipeline.SyncAsync(libDir);
+        Assert.Equal(1, s3.MovedComics);
+        Assert.Equal(0, sscdOnMove.BatchCallCount);
+        Assert.Equal(0, styleOnMove.BatchCallCount);
+
+        // 模擬換版（新增第 4 頁改變內容指紋並產生 tombstone）並驗證壓縮與刪除清理
+        WriteDistinctComicPage(Path.Combine(work2, "04.png"), new SKColor(65, 65, 65), new SKColor(195, 195, 195));
+        var sync4Pipeline = new VisualIndexingPipeline(
+            paths,
+            () => new MockPanelDetector(),
+            () => new DeterministicMockEmbedder(),
+            batchSize: 4,
+            enableStyleIndex: true,
+            styleEmbedderFactory: () => new DeterministicMockEmbedder());
+        var s4 = await sync4Pipeline.SyncAsync(libDir);
+        Assert.Equal(1, s4.IndexedComics);
+
+        int compacted = VisualIndexingPipeline.CompactShards(paths, dimensions: 32, minDeletedRatio: 0.01, styleDimensions: 32);
+        Assert.True(compacted >= 2);
+
+        Directory.Delete(movedWork1, recursive: true);
+        var sync5Pipeline = new VisualIndexingPipeline(
+            paths,
+            () => new MockPanelDetector(),
+            () => new DeterministicMockEmbedder(),
+            batchSize: 4,
+            enableStyleIndex: true,
+            styleEmbedderFactory: () => new DeterministicMockEmbedder());
+        var s5 = await sync5Pipeline.SyncAsync(libDir);
+        Assert.Equal(1, s5.DeletedComics);
+
+        using (var dbAfter = new VisualIndexDatabase(paths.DatabasePath, readOnly: true))
+        {
+            var ov = dbAfter.GetOverview();
+            Assert.Equal(1, ov.MangaCount);
+            Assert.Equal(1, ov.StyleIndexedMangaCount);
+            Assert.Equal(2, ov.StyleVectorCount);
+        }
+    }
+
+    [Fact]
+    public void VisualStylePreprocess_MaintainsAspectRatioAndDetectsGrayscale()
+    {
+        var indices = VisualComicReader.SelectSamplePageIndices(25, maxSamples: 8);
+        Assert.Equal(8, indices.Count);
+        Assert.Equal(0, indices[0]);
+        Assert.Equal(1, indices[1]);
+        Assert.Equal(24, indices[^1]);
+
+        using var grayBmp = new SKBitmap(100, 160, SKColorType.Rgba8888, SKAlphaType.Opaque);
+        using (var c = new SKCanvas(grayBmp))
+        {
+            c.Clear(new SKColor(128, 128, 128));
+        }
+        Assert.True(VisualImagePreprocess.IsGrayscaleBitmap(grayBmp));
+
+        using var colorBmp = new SKBitmap(100, 160, SKColorType.Rgba8888, SKAlphaType.Opaque);
+        using (var c = new SKCanvas(colorBmp))
+        {
+            c.Clear(SKColors.Crimson);
+        }
+        Assert.False(VisualImagePreprocess.IsGrayscaleBitmap(colorBmp));
+
+        using var img = SKImage.FromBitmap(colorBmp);
+        var grayChw = VisualImagePreprocess.CreateStyleCenterCropNormalizedChw(img, targetSize: 64, toGrayscale: true);
+        Assert.Equal(3 * 64 * 64, grayChw.Length);
+    }
+
+    [Fact]
+    public void VisualSearchPageViewModel_AuthorGroupingAndToggle_AggregatesAndExpandsWithoutResearch()
+    {
+        var dataDir = Path.Combine(_tempRoot, "vm_style_group");
+        Directory.CreateDirectory(dataDir);
+
+        using var ctx = new AppDataContext(explicitDataDirectory: dataDir, forceReadOnlyDatabase: false);
+        using var vm = new VisualSearchPageViewModel(ctx, runOnUiAsync: action => { action(); return Task.CompletedTask; });
+
+        var raw = new List<(VisualStyleSearchHit Hit, string DisplayTitle, string? AuthorName)>
+        {
+            (new VisualStyleSearchHit(0.86f, new VisualStyleVectorMeta(1, 0, 10, "A1", @"C:\A\1.zip", VisualStyleVariant.Color, false), VisualStyleVariant.Color), "A1", "AuthorX"),
+            (new VisualStyleSearchHit(0.82f, new VisualStyleVectorMeta(2, 0, 11, "A2", @"C:\A\2.zip", VisualStyleVariant.Grayscale, false), VisualStyleVariant.Grayscale), "A2", "AuthorX"),
+            (new VisualStyleSearchHit(0.79f, new VisualStyleVectorMeta(3, 0, 12, "B1", @"C:\B\1.zip", VisualStyleVariant.Color, false), VisualStyleVariant.Color), "B1", "AuthorY"),
+            (new VisualStyleSearchHit(0.75f, new VisualStyleVectorMeta(4, 0, 13, "U1", @"C:\U\1.zip", VisualStyleVariant.Color, false), VisualStyleVariant.Color), "U1", null),
+            (new VisualStyleSearchHit(0.71f, new VisualStyleVectorMeta(5, 0, 14, "U2", @"C:\U\2.zip", VisualStyleVariant.Grayscale, false), VisualStyleVariant.Grayscale), "U2", ""),
+        };
+
+        // 預設依作者合併代表作：AuthorX 合併 2 本成 1 張代表卡，未登錄作者不誤合併
+        Assert.True(vm.GroupStyleByAuthor);
+        vm.ApplyRawStyleHits(raw, loadPreviews: false);
+        Assert.True(vm.HasStyleResults);
+        Assert.Equal(4, vm.StyleHits.Count);
+        Assert.Equal("A1", vm.StyleHits[0].DisplayTitle);
+        Assert.Equal(2, vm.StyleHits[0].SameAuthorHitCount);
+        Assert.Contains("共命中 2 本", vm.StyleHits[0].AuthorBadgeText);
+        Assert.Equal("B1", vm.StyleHits[1].DisplayTitle);
+        Assert.Equal("U1", vm.StyleHits[2].DisplayTitle);
+        Assert.Equal("U2", vm.StyleHits[3].DisplayTitle);
+        Assert.False(vm.StyleHits[2].HasKnownAuthor);
+
+        // 切換展開全部作品：不需重搜立即顯示全部 5 本
+        vm.ToggleGroupStyleByAuthorCommand.Execute(null);
+        Assert.False(vm.GroupStyleByAuthor);
+        Assert.Equal(5, vm.StyleHits.Count);
+        Assert.Equal("A2", vm.StyleHits[1].DisplayTitle);
+
+        // 測試點選「作者全集」觸發 artist DSL 事件
+        string? capturedDsl = null;
+        vm.OpenInGalleryRequested += dsl => capturedDsl = dsl;
+        vm.StyleHits[0].FilterAuthorInGalleryCommand.Execute(null);
+        Assert.Equal("artist:\"AuthorX\"", capturedDsl);
+
+        // 驗證智慧置頂順序：原頁 < 70% 且有畫風結果時，畫風排 Row 0、原頁排 Row 1
+        vm.HasSearchResults = true;
+        vm.TopPanelSimilarity = 0.55f;
+        Assert.False(vm.IsPanelPrimary);
+        Assert.Equal(0, vm.StyleSectionRow);
+        Assert.Equal(1, vm.PanelSectionRow);
+        Assert.True(vm.ShowPanelCollapseToggle);
+
+        vm.TopPanelSimilarity = 0.91f;
+        Assert.True(vm.IsPanelPrimary);
+        Assert.Equal(0, vm.PanelSectionRow);
+        Assert.Equal(1, vm.StyleSectionRow);
+        Assert.False(vm.ShowPanelCollapseToggle);
     }
 }

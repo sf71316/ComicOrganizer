@@ -1968,7 +1968,8 @@ public sealed partial class AutoArchivePageViewModel : ViewModelBase
                     cfg.RootDirectory,
                     movedPaths,
                     rebuild: false,
-                    enableHeadIndex: cfg.VisualSearchEnableHeadIndex);
+                    enableHeadIndex: cfg.VisualSearchEnableHeadIndex,
+                    enableStyleIndex: cfg.VisualSearchEnableStyleIndex);
             }
         }
         finally

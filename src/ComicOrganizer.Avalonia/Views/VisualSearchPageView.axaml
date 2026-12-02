@@ -13,7 +13,7 @@
       <StackPanel Spacing="8">
         <Grid ColumnDefinitions="*,Auto">
           <StackPanel Grid.Column="0" Spacing="2">
-            <TextBlock Text="🔎 圖搜漫（截圖／分鏡反查）" FontSize="20" FontWeight="Bold" />
+            <TextBlock Text="🔎 圖搜漫（原頁反查 · 人物畫風）" FontSize="20" FontWeight="Bold" />
             <TextBlock Text="{Binding IndexSummaryText}" FontSize="12" Opacity="0.82" />
             <TextBlock Text="{Binding ShardsSummaryText}" FontSize="11.5" Opacity="0.65" />
           </StackPanel>
@@ -188,113 +188,266 @@
               <StackPanel VerticalAlignment="Center"
                           HorizontalAlignment="Center"
                           Spacing="6"
-                          IsVisible="{Binding !HasSearchResults}">
+                          IsVisible="{Binding !HasAnyResults}">
                 <TextBlock Text="🔍" FontSize="38" HorizontalAlignment="Center" Opacity="0.5" />
-                <TextBlock Text="輸入截圖後將在此顯示 Top 命中結果與分鏡定位"
+                <TextBlock Text="輸入截圖後將在此同時顯示原頁定位與相似人物畫風"
                            FontSize="13.5"
                            Opacity="0.7" />
               </StackPanel>
             </Panel>
 
-            <ScrollViewer IsVisible="{Binding HasSearchResults}">
-              <ItemsControl ItemsSource="{Binding SearchHits}">
-                <ItemsControl.ItemsPanel>
-                  <ItemsPanelTemplate>
-                    <WrapPanel Orientation="Horizontal" />
-                  </ItemsPanelTemplate>
-                </ItemsControl.ItemsPanel>
-                <ItemsControl.ItemTemplate>
-                  <DataTemplate DataType="vm:VisualSearchHitCardVm">
-                    <Border Width="290"
-                            Margin="0,0,12,12"
-                            Padding="10"
-                            CornerRadius="12"
-                            BorderThickness="1"
-                            BorderBrush="{DynamicResource SukiBorderBrush}"
-                            Background="#0C808080">
-                      <StackPanel Spacing="8">
-                        <Grid ColumnDefinitions="Auto,*,Auto">
-                          <Border Grid.Column="0"
-                                  CornerRadius="6"
-                                  Padding="7,2"
-                                  Background="{Binding SimilarityBadgeBrush}">
-                            <TextBlock Text="{Binding SimilarityText}"
-                                       FontSize="12"
-                                       FontWeight="Bold"
-                                       Foreground="White" />
-                          </Border>
-                          <TextBlock Grid.Column="1"
-                                     Text="{Binding MatchKindBadge}"
-                                     FontSize="11.5"
-                                     Opacity="0.82"
-                                     Margin="8,0,0,0"
-                                     VerticalAlignment="Center" />
-                          <TextBlock Grid.Column="2"
-                                     Text="{Binding Rank, StringFormat='#{0}'}"
-                                     FontSize="12"
-                                     FontWeight="Bold"
-                                     Opacity="0.65"
-                                     VerticalAlignment="Center" />
-                        </Grid>
+            <ScrollViewer IsVisible="{Binding HasAnyResults}">
+              <Grid RowDefinitions="Auto,Auto" RowSpacing="16">
 
-                        <Border Height="220"
-                                CornerRadius="8"
-                                ClipToBounds="True"
-                                Background="#18000000">
-                          <Image Source="{Binding PreviewBitmap}"
-                                 Stretch="Uniform" />
+                <!-- 區塊 A：原頁／分鏡命中（高信心自動置頂；低信心且有畫風結果時自動收合置底） -->
+                <StackPanel Grid.Row="{Binding PanelSectionRow}"
+                            Spacing="8"
+                            IsVisible="{Binding HasSearchResults}">
+                  <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                    <TextBlock Grid.Column="0"
+                               Text="{Binding PanelSectionHeaderText}"
+                               FontSize="14.5"
+                               FontWeight="Bold"
+                               VerticalAlignment="Center" />
+                    <Button Grid.Column="1"
+                            Classes="Outlined"
+                            Padding="10,4"
+                            IsVisible="{Binding ShowPanelCollapseToggle}"
+                            Content="{Binding PanelSectionToggleText}"
+                            Command="{Binding TogglePanelSectionExpandedCommand}"
+                            FontSize="12" />
+                  </Grid>
+
+                  <ItemsControl ItemsSource="{Binding SearchHits}"
+                                IsVisible="{Binding IsPanelSectionExpanded}">
+                    <ItemsControl.ItemsPanel>
+                      <ItemsPanelTemplate>
+                        <WrapPanel Orientation="Horizontal" />
+                      </ItemsPanelTemplate>
+                    </ItemsControl.ItemsPanel>
+                    <ItemsControl.ItemTemplate>
+                      <DataTemplate DataType="vm:VisualSearchHitCardVm">
+                        <Border Width="290"
+                                Margin="0,0,12,12"
+                                Padding="10"
+                                CornerRadius="12"
+                                BorderThickness="1"
+                                BorderBrush="{DynamicResource SukiBorderBrush}"
+                                Background="#0C808080">
+                          <StackPanel Spacing="8">
+                            <Grid ColumnDefinitions="Auto,*,Auto">
+                              <Border Grid.Column="0"
+                                      CornerRadius="6"
+                                      Padding="7,2"
+                                      Background="{Binding SimilarityBadgeBrush}">
+                                <TextBlock Text="{Binding SimilarityText}"
+                                           FontSize="12"
+                                           FontWeight="Bold"
+                                           Foreground="White" />
+                              </Border>
+                              <TextBlock Grid.Column="1"
+                                         Text="{Binding MatchKindBadge}"
+                                         FontSize="11.5"
+                                         Opacity="0.82"
+                                         Margin="8,0,0,0"
+                                         VerticalAlignment="Center" />
+                              <TextBlock Grid.Column="2"
+                                         Text="{Binding Rank, StringFormat='#{0}'}"
+                                         FontSize="12"
+                                         FontWeight="Bold"
+                                         Opacity="0.65"
+                                         VerticalAlignment="Center" />
+                            </Grid>
+
+                            <Border Height="220"
+                                    CornerRadius="8"
+                                    ClipToBounds="True"
+                                    Background="#18000000">
+                              <Image Source="{Binding PreviewBitmap}"
+                                     Stretch="Uniform" />
+                            </Border>
+
+                            <StackPanel Spacing="2">
+                              <TextBlock Text="{Binding DisplayTitle}"
+                                         FontSize="13"
+                                         FontWeight="SemiBold"
+                                         TextTrimming="CharacterEllipsis"
+                                         ToolTip.Tip="{Binding DisplayTitle}" />
+                              <TextBlock Text="{Binding AuthorName}"
+                                         FontSize="11.5"
+                                         Opacity="0.72"
+                                         TextTrimming="CharacterEllipsis" />
+                              <TextBlock Text="{Binding PageBadgeText}"
+                                         FontSize="11.5"
+                                         FontWeight="Medium"
+                                         Foreground="{DynamicResource SukiPrimaryColor}"
+                                         TextTrimming="CharacterEllipsis" />
+                            </StackPanel>
+
+                            <Grid RowDefinitions="Auto,Auto" RowSpacing="6">
+                              <Button Grid.Row="0"
+                                      Classes="Flat"
+                                      Padding="10,6"
+                                      HorizontalAlignment="Stretch"
+                                      HorizontalContentAlignment="Center"
+                                      Command="{Binding OpenInReaderCommand}">
+                                <TextBlock Text="📖 跳至此頁閱讀" FontSize="12" FontWeight="SemiBold" />
+                              </Button>
+                              <Grid Grid.Row="1" ColumnDefinitions="*,Auto" ColumnSpacing="6">
+                                <Button Grid.Column="0"
+                                        Classes="Outlined"
+                                        Padding="10,6"
+                                        HorizontalAlignment="Stretch"
+                                        HorizontalContentAlignment="Center"
+                                        Command="{Binding OpenInGalleryCommand}"
+                                        ToolTip.Tip="在漫畫庫畫廊開啟所在作品集">
+                                  <TextBlock Text="📚 移至作品集" FontSize="12" FontWeight="SemiBold" />
+                                </Button>
+                                <Button Grid.Column="1"
+                                        Classes="Outlined"
+                                        Padding="10,6"
+                                        Command="{Binding RevealInExplorerCommand}"
+                                        ToolTip.Tip="於檔案總管顯示">
+                                  <TextBlock Text="📂" FontSize="12" />
+                                </Button>
+                              </Grid>
+                            </Grid>
+                          </StackPanel>
                         </Border>
+                      </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                  </ItemsControl>
+                </StackPanel>
 
-                        <StackPanel Spacing="2">
-                          <TextBlock Text="{Binding DisplayTitle}"
-                                     FontSize="13"
-                                     FontWeight="SemiBold"
-                                     TextTrimming="CharacterEllipsis"
-                                     ToolTip.Tip="{Binding DisplayTitle}" />
-                          <TextBlock Text="{Binding AuthorName}"
-                                     FontSize="11.5"
-                                     Opacity="0.72"
-                                     TextTrimming="CharacterEllipsis" />
-                          <TextBlock Text="{Binding PageBadgeText}"
-                                     FontSize="11.5"
-                                     FontWeight="Medium"
-                                     Foreground="{DynamicResource SukiPrimaryColor}"
-                                     TextTrimming="CharacterEllipsis" />
-                        </StackPanel>
+                <!-- 區塊 B：相似人物畫風（Kaloscope 3.0 · 預設依作者合併代表作） -->
+                <StackPanel Grid.Row="{Binding StyleSectionRow}"
+                            Spacing="8"
+                            IsVisible="{Binding HasStyleResults}">
+                  <Grid ColumnDefinitions="*,Auto" ColumnSpacing="8">
+                    <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                      <TextBlock Text="🎨 相似人物畫風（Kaloscope 3.0）"
+                                 FontSize="14.5"
+                                 FontWeight="Bold"
+                                 VerticalAlignment="Center" />
+                      <TextBlock Text="{Binding StyleSectionSummaryText}"
+                                 FontSize="12"
+                                 Opacity="0.72"
+                                 VerticalAlignment="Center" />
+                    </StackPanel>
+                    <Button Grid.Column="1"
+                            Classes="Outlined"
+                            Padding="10,4"
+                            Content="{Binding StyleGroupModeToggleText}"
+                            Command="{Binding ToggleGroupStyleByAuthorCommand}"
+                            ToolTip.Tip="在「每位作者顯示最相似代表作」與「展開全部作品」之間即時切換（不重跑模型）"
+                            FontSize="12" />
+                  </Grid>
 
-                        <Grid RowDefinitions="Auto,Auto" RowSpacing="6">
-                          <Button Grid.Row="0"
-                                  Classes="Flat"
-                                  Padding="10,6"
-                                  HorizontalAlignment="Stretch"
-                                  HorizontalContentAlignment="Center"
-                                  Command="{Binding OpenInReaderCommand}">
-                            <TextBlock Text="📖 跳至此頁閱讀" FontSize="12" FontWeight="SemiBold" />
-                          </Button>
-                          <Grid Grid.Row="1" ColumnDefinitions="*,Auto" ColumnSpacing="6">
-                            <Button Grid.Column="0"
-                                    Classes="Outlined"
-                                    Padding="10,6"
-                                    HorizontalAlignment="Stretch"
-                                    HorizontalContentAlignment="Center"
-                                    Command="{Binding OpenInGalleryCommand}"
-                                    ToolTip.Tip="在漫畫庫畫廊開啟所在作品集">
-                              <TextBlock Text="📚 移至作品集" FontSize="12" FontWeight="SemiBold" />
-                            </Button>
-                            <Button Grid.Column="1"
-                                    Classes="Outlined"
-                                    Padding="10,6"
-                                    Command="{Binding RevealInExplorerCommand}"
-                                    ToolTip.Tip="於檔案總管顯示">
-                              <TextBlock Text="📂" FontSize="12" />
-                            </Button>
-                          </Grid>
-                        </Grid>
-                      </StackPanel>
-                    </Border>
-                  </DataTemplate>
-                </ItemsControl.ItemTemplate>
-              </ItemsControl>
+                  <ItemsControl ItemsSource="{Binding StyleHits}">
+                    <ItemsControl.ItemsPanel>
+                      <ItemsPanelTemplate>
+                        <WrapPanel Orientation="Horizontal" />
+                      </ItemsPanelTemplate>
+                    </ItemsControl.ItemsPanel>
+                    <ItemsControl.ItemTemplate>
+                      <DataTemplate DataType="vm:VisualStyleHitCardVm">
+                        <Border Width="290"
+                                Margin="0,0,12,12"
+                                Padding="10"
+                                CornerRadius="12"
+                                BorderThickness="1"
+                                BorderBrush="{DynamicResource SukiBorderBrush}"
+                                Background="#0C808080">
+                          <StackPanel Spacing="8">
+                            <Grid ColumnDefinitions="Auto,*,Auto">
+                              <Border Grid.Column="0"
+                                      CornerRadius="6"
+                                      Padding="7,2"
+                                      Background="{Binding SimilarityBadgeBrush}">
+                                <TextBlock Text="{Binding SimilarityText}"
+                                           FontSize="12"
+                                           FontWeight="Bold"
+                                           Foreground="White" />
+                              </Border>
+                              <TextBlock Grid.Column="1"
+                                         Text="{Binding MatchKindBadge}"
+                                         FontSize="11.5"
+                                         Opacity="0.82"
+                                         Margin="8,0,0,0"
+                                         VerticalAlignment="Center" />
+                              <TextBlock Grid.Column="2"
+                                         Text="{Binding Rank, StringFormat='#{0}'}"
+                                         FontSize="12"
+                                         FontWeight="Bold"
+                                         Opacity="0.65"
+                                         VerticalAlignment="Center" />
+                            </Grid>
+
+                            <Border Height="220"
+                                    CornerRadius="8"
+                                    ClipToBounds="True"
+                                    Background="#18000000">
+                              <Image Source="{Binding PreviewBitmap}"
+                                     Stretch="Uniform" />
+                            </Border>
+
+                            <StackPanel Spacing="2">
+                              <TextBlock Text="{Binding DisplayTitle}"
+                                         FontSize="13"
+                                         FontWeight="SemiBold"
+                                         TextTrimming="CharacterEllipsis"
+                                         ToolTip.Tip="{Binding DisplayTitle}" />
+                              <TextBlock Text="{Binding AuthorBadgeText}"
+                                         FontSize="11.5"
+                                         FontWeight="Medium"
+                                         Foreground="{DynamicResource SukiPrimaryColor}"
+                                         TextTrimming="CharacterEllipsis" />
+                            </StackPanel>
+
+                            <Grid RowDefinitions="Auto,Auto" RowSpacing="6">
+                              <Button Grid.Row="0"
+                                      Classes="Flat"
+                                      Padding="10,6"
+                                      HorizontalAlignment="Stretch"
+                                      HorizontalContentAlignment="Center"
+                                      Command="{Binding OpenInReaderCommand}">
+                                <TextBlock Text="📖 從封面開始閱讀" FontSize="12" FontWeight="SemiBold" />
+                              </Button>
+                              <Grid Grid.Row="1" ColumnDefinitions="*,Auto,Auto" ColumnSpacing="6">
+                                <Button Grid.Column="0"
+                                        Classes="Outlined"
+                                        Padding="8,6"
+                                        HorizontalAlignment="Stretch"
+                                        HorizontalContentAlignment="Center"
+                                        Command="{Binding OpenInGalleryCommand}"
+                                        ToolTip.Tip="於漫畫庫定位此代表作">
+                                  <TextBlock Text="📚 作品集" FontSize="12" FontWeight="SemiBold" />
+                                </Button>
+                                <Button Grid.Column="1"
+                                        Classes="Outlined"
+                                        Padding="8,6"
+                                        IsVisible="{Binding HasKnownAuthor}"
+                                        Command="{Binding FilterAuthorInGalleryCommand}"
+                                        ToolTip.Tip="於畫廊篩選此作者全作品">
+                                  <TextBlock Text="👤 作者全集" FontSize="12" FontWeight="SemiBold" />
+                                </Button>
+                                <Button Grid.Column="2"
+                                        Classes="Outlined"
+                                        Padding="9,6"
+                                        Command="{Binding RevealInExplorerCommand}"
+                                        ToolTip.Tip="於檔案總管顯示">
+                                  <TextBlock Text="📂" FontSize="12" />
+                                </Button>
+                              </Grid>
+                            </Grid>
+                          </StackPanel>
+                        </Border>
+                      </DataTemplate>
+                    </ItemsControl.ItemTemplate>
+                  </ItemsControl>
+                </StackPanel>
+
+              </Grid>
             </ScrollViewer>
 
             <!-- 搜尋中遮罩與中央 Loading 動畫 -->

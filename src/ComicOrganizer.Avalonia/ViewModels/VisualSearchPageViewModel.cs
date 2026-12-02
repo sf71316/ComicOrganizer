@@ -96,10 +96,116 @@ public sealed partial class VisualSearchHitCardVm : ObservableObject, IDisposabl
     }
 }
 
+/// <summary>人物畫風相似命中卡片 ViewModel（Kaloscope 3.0）。</summary>
+public sealed partial class VisualStyleHitCardVm : ObservableObject, IDisposable
+{
+    private readonly Func<string, byte[]?>? _loadThumbFallback;
+    private readonly Action<VisualStyleHitCardVm> _onOpenInReader;
+    private readonly Action<VisualStyleHitCardVm> _onOpenInGallery;
+    private readonly Action<VisualStyleHitCardVm> _onFilterAuthorInGallery;
+    private readonly Action<VisualStyleHitCardVm> _onRevealInExplorer;
+
+    public VisualStyleHitCardVm(
+        int rank,
+        VisualStyleSearchHit hit,
+        string displayTitle,
+        string? authorName,
+        int sameAuthorHitCount,
+        Action<VisualStyleHitCardVm> onOpenInReader,
+        Action<VisualStyleHitCardVm> onOpenInGallery,
+        Action<VisualStyleHitCardVm> onFilterAuthorInGallery,
+        Action<VisualStyleHitCardVm> onRevealInExplorer,
+        Func<string, byte[]?>? loadThumbFallback = null)
+    {
+        Rank = rank;
+        Similarity = hit.Similarity;
+        Meta = hit.Meta;
+        MatchedVariant = hit.MatchedVariant;
+        DisplayTitle = displayTitle;
+        AuthorName = string.IsNullOrWhiteSpace(authorName) ? "未登錄作者" : authorName;
+        SameAuthorHitCount = Math.Max(1, sameAuthorHitCount);
+        _onOpenInReader = onOpenInReader;
+        _onOpenInGallery = onOpenInGallery;
+        _onFilterAuthorInGallery = onFilterAuthorInGallery;
+        _onRevealInExplorer = onRevealInExplorer;
+        _loadThumbFallback = loadThumbFallback;
+    }
+
+    public int Rank { get; }
+    public float Similarity { get; }
+    public VisualStyleVectorMeta Meta { get; }
+    public VisualStyleVariant MatchedVariant { get; }
+    public string DisplayTitle { get; }
+    public string AuthorName { get; }
+    public int SameAuthorHitCount { get; }
+
+    public bool HasKnownAuthor => !string.IsNullOrWhiteSpace(AuthorName) && !string.Equals(AuthorName, "未登錄作者", StringComparison.Ordinal);
+
+    public string SimilarityText => $"{Math.Clamp(Similarity * 100f, 0f, 100f):F1}%";
+
+    public IBrush SimilarityBadgeBrush => Similarity switch
+    {
+        >= 0.78f => new SolidColorBrush(Color.Parse("#16A34A")),
+        >= 0.62f => new SolidColorBrush(Color.Parse("#0284C7")),
+        _ => new SolidColorBrush(Color.Parse("#D97706")),
+    };
+
+    public string MatchKindBadge => MatchedVariant == VisualStyleVariant.Grayscale
+        ? "🖋 灰階線條比對"
+        : "🎨 彩圖畫風比對";
+
+    public string AuthorBadgeText => HasKnownAuthor && SameAuthorHitCount > 1
+        ? $"{AuthorName}（此作者共命中 {SameAuthorHitCount} 本）"
+        : AuthorName;
+
+    [ObservableProperty]
+    private Bitmap? _previewBitmap;
+
+    public void LoadPreviewOnBackground()
+    {
+        _ = Task.Run(() =>
+        {
+            byte[]? jpeg = _loadThumbFallback?.Invoke(Meta.MangaPath);
+            if (jpeg is not { Length: > 0 })
+            {
+                jpeg = VisualSearchEngine.RenderCoverPreviewJpeg(Meta.MangaPath, maxWidth: 340);
+            }
+            if (jpeg is { Length: > 0 })
+            {
+                using var ms = new MemoryStream(jpeg, writable: false);
+                var bmp = new Bitmap(ms);
+                ExploreCardVmBase.DefaultRunOnUiAsync(() =>
+                {
+                    PreviewBitmap?.Dispose();
+                    PreviewBitmap = bmp;
+                });
+            }
+        });
+    }
+
+    [RelayCommand]
+    private void OpenInReader() => _onOpenInReader(this);
+
+    [RelayCommand]
+    private void OpenInGallery() => _onOpenInGallery(this);
+
+    [RelayCommand]
+    private void FilterAuthorInGallery() => _onFilterAuthorInGallery(this);
+
+    [RelayCommand]
+    private void RevealInExplorer() => _onRevealInExplorer(this);
+
+    public void Dispose()
+    {
+        PreviewBitmap?.Dispose();
+        PreviewBitmap = null;
+    }
+}
+
 /// <summary>
 /// 「🔎 圖搜漫」頁面 ViewModel：
-/// - 支援 Ctrl+V 貼上截圖、拖曳圖片檔與選檔查詢（純 CPU + MMap 執行，0 VRAM）。
-/// - 透過獨立 --visual-index-worker 子行程進行 GPU 建庫與增量同步（含新作者發現、搬移零重算、刪除清理、中斷續建）。
+/// - 支援 Ctrl+V 貼上截圖、拖曳圖片檔與選檔一次查詢（純 CPU + MMap 同時比對原頁分鏡與 Kaloscope 人物畫風，0 VRAM）。
+/// - 透過獨立 --visual-index-worker 子行程進行 GPU 建庫與增量同步（含新作者發現、搬移零重算、刪除清理、中斷續建與人頭/畫風增量補建）。
 /// </summary>
 public sealed partial class VisualSearchPageViewModel : ViewModelBase, IDisposable
 {
@@ -109,6 +215,7 @@ public sealed partial class VisualSearchPageViewModel : ViewModelBase, IDisposab
     private readonly IReaderWindowLauncher _readerLauncher;
     private readonly Func<Action, Task> _runOnUiAsync;
     private readonly SemaphoreSlim _searchGate = new(1, 1);
+    private readonly List<(VisualStyleSearchHit Hit, string DisplayTitle, string? AuthorName)> _rawStyleHits = [];
 
     private VisualSearchEngine? _searchEngine;
     private bool _disposed;
@@ -153,6 +260,8 @@ public sealed partial class VisualSearchPageViewModel : ViewModelBase, IDisposab
     }
 
     public ObservableCollection<VisualSearchHitCardVm> SearchHits { get; } = new();
+
+    public ObservableCollection<VisualStyleHitCardVm> StyleHits { get; } = new();
 
     public event Action? OpenSettingsRequested;
     public event Action<string, string?>? OpenFolderInGalleryRequested;
@@ -207,7 +316,71 @@ public sealed partial class VisualSearchPageViewModel : ViewModelBase, IDisposab
     private string _queryMetricsText = "等待查詢截圖…";
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasAnyResults))]
+    [NotifyPropertyChangedFor(nameof(IsPanelPrimary))]
+    [NotifyPropertyChangedFor(nameof(PanelSectionRow))]
+    [NotifyPropertyChangedFor(nameof(StyleSectionRow))]
+    [NotifyPropertyChangedFor(nameof(ShowPanelCollapseToggle))]
+    [NotifyPropertyChangedFor(nameof(PanelSectionToggleText))]
     private bool _hasSearchResults;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasAnyResults))]
+    [NotifyPropertyChangedFor(nameof(IsPanelPrimary))]
+    [NotifyPropertyChangedFor(nameof(PanelSectionRow))]
+    [NotifyPropertyChangedFor(nameof(StyleSectionRow))]
+    [NotifyPropertyChangedFor(nameof(ShowPanelCollapseToggle))]
+    [NotifyPropertyChangedFor(nameof(PanelSectionToggleText))]
+    private bool _hasStyleResults;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(IsPanelPrimary))]
+    [NotifyPropertyChangedFor(nameof(PanelSectionRow))]
+    [NotifyPropertyChangedFor(nameof(StyleSectionRow))]
+    [NotifyPropertyChangedFor(nameof(ShowPanelCollapseToggle))]
+    [NotifyPropertyChangedFor(nameof(PanelSectionToggleText))]
+    private float _topPanelSimilarity;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(PanelSectionToggleText))]
+    private bool _isPanelSectionExpanded = true;
+
+    [ObservableProperty]
+    private bool _groupStyleByAuthor = true;
+
+    [ObservableProperty]
+    private string _styleSectionSummaryText = string.Empty;
+
+    [ObservableProperty]
+    private string _panelSectionHeaderText = "🎯 原頁／分鏡命中";
+
+    public bool HasAnyResults => HasSearchResults || HasStyleResults;
+
+    public bool IsPanelPrimary => HasSearchResults && (!HasStyleResults || TopPanelSimilarity >= 0.70f);
+
+    public int PanelSectionRow => IsPanelPrimary ? 0 : 1;
+
+    public int StyleSectionRow => IsPanelPrimary ? 1 : 0;
+
+    public bool ShowPanelCollapseToggle => HasSearchResults && HasStyleResults && TopPanelSimilarity < 0.70f;
+
+    public string PanelSectionToggleText => IsPanelSectionExpanded
+        ? "▼ 收合原頁低信心候選"
+        : $"▶ 展開原頁低信心候選（{SearchHits.Count} 筆 · 最高 {Math.Clamp(TopPanelSimilarity * 100f, 0f, 100f):F1}%）";
+
+    public string StyleGroupModeToggleText => GroupStyleByAuthor ? "👤 已依作者合併代表作" : "📚 已展開全部作品";
+
+    partial void OnGroupStyleByAuthorChanged(bool value)
+    {
+        OnPropertyChanged(nameof(StyleGroupModeToggleText));
+        RebuildStyleCardsFromRaw();
+    }
+
+    [RelayCommand]
+    private void TogglePanelSectionExpanded() => IsPanelSectionExpanded = !IsPanelSectionExpanded;
+
+    [RelayCommand]
+    private void ToggleGroupStyleByAuthor() => GroupStyleByAuthor = !GroupStyleByAuthor;
 
     public string SyncButtonText => IsIndexing ? "⏹ 停止建庫" : "⚡ 增量更新索引";
     public string RebuildButtonText => ConfirmRebuildPending ? "⚠️ 再次點擊確認清空重建" : "🗑️ 全部重建";
@@ -254,8 +427,9 @@ public sealed partial class VisualSearchPageViewModel : ViewModelBase, IDisposab
                 : "-";
 
             IndexSummaryText =
-                $"已索引 {ov.MangaCount:N0} 本 · {ov.TotalPages:N0} 頁 · {ov.ActiveVectorCount:N0} 筆向量" +
+                $"已索引 {ov.MangaCount:N0} 本 · {ov.TotalPages:N0} 頁 · {ov.ActiveVectorCount:N0} 筆分鏡向量" +
                 (ov.HeadVectorCount > 0 ? $"（含頭像 {ov.HeadVectorCount:N0}）" : "") +
+                (ov.StyleVectorCount > 0 ? $" · 畫風 {ov.StyleIndexedMangaCount:N0} 本（{ov.StyleVectorCount:N0} 筆）" : "") +
                 $" · 佔用 {diskMb:F1} MB（更新：{updatedText}）";
 
             int pendingHeadBackfill = _dataContext.Config.VisualSearchEnableHeadIndex && paths.IsHeadModelReady()
@@ -267,11 +441,21 @@ public sealed partial class VisualSearchPageViewModel : ViewModelBase, IDisposab
                     ? " · 已開啟頭像索引（尚缺 head_detector.onnx）"
                     : "");
 
+            int pendingStyleBackfill = _dataContext.Config.VisualSearchEnableStyleIndex && paths.IsStyleModelReady()
+                ? Math.Max(0, ov.MangaCount - ov.StyleIndexedMangaCount)
+                : 0;
+            string styleHint = pendingStyleBackfill > 0
+                ? $" · 尚有 {pendingStyleBackfill:N0} 本待增量補建畫風索引"
+                : (_dataContext.Config.VisualSearchEnableStyleIndex && !paths.IsStyleModelReady()
+                    ? " · 已開啟畫風索引（尚缺 style_encoder.onnx）"
+                    : "");
+
             ShardsSummaryText = (ov.Shards.Count == 0
                 ? "尚無向量分片"
-                : $"向量分片：{ov.Shards.Count} 個 · 待回收刪除紀錄：{ov.DeletedVectorCount:N0} 筆") + headHint;
+                : $"向量分片：分鏡 {ov.Shards.Count} 個" + (ov.StyleShards is { Count: > 0 } ? $" / 畫風 {ov.StyleShards.Count} 個" : "") + $" · 待回收刪除紀錄：{ov.DeletedVectorCount:N0} 筆") + headHint + styleHint;
 
-            NeedsCompactionHint = ov.Shards.Any(s => s.DeletedCount > 0 && s.DeletedRatio >= 0.15);
+            NeedsCompactionHint = ov.Shards.Any(s => s.DeletedCount > 0 && s.DeletedRatio >= 0.15)
+                || (ov.StyleShards != null && ov.StyleShards.Any(s => s.DeletedCount > 0 && s.DeletedRatio >= 0.15));
         }
         catch (Exception ex)
         {
@@ -337,6 +521,16 @@ public sealed partial class VisualSearchPageViewModel : ViewModelBase, IDisposab
                 5);
         }
 
+        bool enableStyleIndex = cfg.VisualSearchEnableStyleIndex;
+        if (enableStyleIndex && !paths.IsStyleModelReady())
+        {
+            _dataContext.TryShowToast(
+                "尚未匯入人物畫風模型",
+                $"已開啟人物畫風索引但找不到 {VisualSearchPaths.StyleModelFileName}，本次略過畫風建庫。",
+                NotificationType.Warning,
+                5);
+        }
+
         // 先釋放查詢 MMap 句柄，防止 Windows 鎖檔衝突
         DisposeSearchEngine();
         ProgressPercent = 0;
@@ -346,7 +540,8 @@ public sealed partial class VisualSearchPageViewModel : ViewModelBase, IDisposab
             cfg.RootDirectory,
             specificPaths: null,
             rebuild: rebuild,
-            enableHeadIndex: enableHeadIndex).ConfigureAwait(false);
+            enableHeadIndex: enableHeadIndex,
+            enableStyleIndex: enableStyleIndex).ConfigureAwait(false);
     }
 
     [RelayCommand]
@@ -436,37 +631,67 @@ public sealed partial class VisualSearchPageViewModel : ViewModelBase, IDisposab
         await _searchGate.WaitAsync().ConfigureAwait(false);
         try
         {
-            var report = await Task.Run(() =>
+            bool includeStyleSearch = paths.IsStyleModelReady() && paths.HasAnyStyleShard();
+            var unifiedReport = await Task.Run(() =>
             {
                 _searchEngine ??= new VisualSearchEngine(paths);
-                return _searchEngine.SearchImage(
+                return _searchEngine.SearchUnified(
                     bitmapCopy,
-                    topK: 12,
+                    panelTopK: 12,
+                    styleTopK: 40,
                     trimBorders: true,
-                    enableMultiCropRerank: EnableMultiCropRerank);
+                    enableMultiCropRerank: EnableMultiCropRerank,
+                    includeStyleSearch: includeStyleSearch);
             }).ConfigureAwait(false);
 
+            var panelReport = unifiedReport.PanelReport;
+
             // 嘗試從主庫 cache.db 補齊作者與正式標題（唯讀快速查詢）
-            var cards = new List<VisualSearchHitCardVm>(report.Hits.Count);
-            for (int i = 0; i < report.Hits.Count; i++)
+            var cards = new List<VisualSearchHitCardVm>(panelReport.Hits.Count);
+            for (int i = 0; i < panelReport.Hits.Count; i++)
             {
-                var hit = report.Hits[i];
+                var hit = panelReport.Hits[i];
                 var (title, author) = TryResolveWorkInfoFromMainStore(hit.Meta.MangaPath, hit.Meta.MangaTitle);
                 var card = new VisualSearchHitCardVm(i + 1, hit, title, author, OnOpenHitInReader, OnRevealHitInExplorer, OnOpenHitInGallery);
                 card.LoadPreviewOnBackground();
                 cards.Add(card);
             }
 
+            var resolvedStyles = new List<(VisualStyleSearchHit Hit, string DisplayTitle, string? AuthorName)>(unifiedReport.StyleHits.Count);
+            foreach (var styleHit in unifiedReport.StyleHits)
+            {
+                var (title, author) = TryResolveWorkInfoFromMainStore(styleHit.Meta.MangaPath, styleHit.Meta.MangaTitle);
+                resolvedStyles.Add((styleHit, title, author));
+            }
+
+            float topPanelSim = panelReport.Hits.Count > 0 ? panelReport.Hits[0].Similarity : 0f;
+
             await _runOnUiAsync(() =>
             {
                 ClearHitCards();
                 foreach (var c in cards) SearchHits.Add(c);
+                TopPanelSimilarity = topPanelSim;
                 HasSearchResults = SearchHits.Count > 0;
-                QueryMetricsText =
-                    $"命中 {SearchHits.Count} 筆 · 總計 {report.TotalMs:F1} ms" +
-                    $"（前處理 {report.PreprocessMs:F1} + CPU推論 {report.EmbedMs:F1} + MMap {report.VectorSearchMs:F1} ms" +
-                    (report.RerankTriggered ? $" + Multi-Crop精排 {report.RerankMs:F1} ms" : "") +
-                    " · 0 VRAM）";
+                ApplyRawStyleHits(resolvedStyles);
+
+                // 當分鏡未達高信心（< 70%）且有畫風結果時，自動收合原頁候選並優先置頂展示人物畫風
+                IsPanelSectionExpanded = !HasStyleResults || topPanelSim >= 0.70f;
+                PanelSectionHeaderText = $"🎯 原頁／分鏡命中（{SearchHits.Count} 筆）";
+
+                if (unifiedReport.StyleSearchExecuted)
+                {
+                    QueryMetricsText =
+                        $"原頁 {SearchHits.Count} 筆 · 畫風 {StyleHits.Count} 項（原候選 {_rawStyleHits.Count} 本）· 總計 {unifiedReport.TotalMs:F1} ms" +
+                        $"（SSCD {panelReport.TotalMs:F1} + 畫風 {unifiedReport.StyleEmbedMs + unifiedReport.StyleSearchMs:F1} ms · 0 VRAM）";
+                }
+                else
+                {
+                    QueryMetricsText =
+                        $"命中 {SearchHits.Count} 筆 · 總計 {panelReport.TotalMs:F1} ms" +
+                        $"（前處理 {panelReport.PreprocessMs:F1} + CPU推論 {panelReport.EmbedMs:F1} + MMap {panelReport.VectorSearchMs:F1} ms" +
+                        (panelReport.RerankTriggered ? $" + Multi-Crop精排 {panelReport.RerankMs:F1} ms" : "") +
+                        " · 0 VRAM）";
+                }
                 IsSearching = false;
             }).ConfigureAwait(false);
         }
@@ -513,13 +738,101 @@ public sealed partial class VisualSearchPageViewModel : ViewModelBase, IDisposab
         QuerySourceInfo = "按 Ctrl+V 貼上截圖、拖曳圖片至此，或點擊上方選擇截圖";
         QueryMetricsText = "等待查詢截圖…";
         ClearHitCards();
+        _rawStyleHits.Clear();
+        ClearStyleCards();
         HasSearchResults = false;
+        HasStyleResults = false;
+        TopPanelSimilarity = 0f;
+        IsPanelSectionExpanded = true;
+        StyleSectionSummaryText = string.Empty;
+    }
+
+    internal void ApplyRawStyleHits(IEnumerable<(VisualStyleSearchHit Hit, string DisplayTitle, string? AuthorName)> items, bool loadPreviews = true)
+    {
+        _rawStyleHits.Clear();
+        _rawStyleHits.AddRange(items.OrderByDescending(x => x.Hit.Similarity));
+        RebuildStyleCardsFromRaw(loadPreviews);
+    }
+
+    private void RebuildStyleCardsFromRaw(bool loadPreviews = true)
+    {
+        ClearStyleCards();
+        if (_rawStyleHits.Count == 0)
+        {
+            HasStyleResults = false;
+            StyleSectionSummaryText = string.Empty;
+            return;
+        }
+
+        // 先統計每位已知作者於本次命中清單中的總本數
+        var authorCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+        foreach (var item in _rawStyleHits)
+        {
+            if (!string.IsNullOrWhiteSpace(item.AuthorName) &&
+                !string.Equals(item.AuthorName, "未登錄作者", StringComparison.Ordinal))
+            {
+                authorCounts[item.AuthorName] = authorCounts.GetValueOrDefault(item.AuthorName, 0) + 1;
+            }
+        }
+
+        IEnumerable<(VisualStyleSearchHit Hit, string DisplayTitle, string? AuthorName)> selected;
+        if (GroupStyleByAuthor)
+        {
+            var seenAuthors = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            var list = new List<(VisualStyleSearchHit Hit, string DisplayTitle, string? AuthorName)>();
+            foreach (var item in _rawStyleHits)
+            {
+                bool hasKnownAuthor = !string.IsNullOrWhiteSpace(item.AuthorName)
+                    && !string.Equals(item.AuthorName, "未登錄作者", StringComparison.Ordinal);
+                if (!hasKnownAuthor || seenAuthors.Add(item.AuthorName!))
+                {
+                    list.Add(item);
+                }
+            }
+            selected = list.Take(16);
+        }
+        else
+        {
+            selected = _rawStyleHits.Take(24);
+        }
+
+        int rank = 1;
+        foreach (var (hit, title, author) in selected)
+        {
+            int sameCount = !string.IsNullOrWhiteSpace(author) && authorCounts.TryGetValue(author, out int c) ? c : 1;
+            var card = new VisualStyleHitCardVm(
+                rank++,
+                hit,
+                title,
+                author,
+                sameCount,
+                OnOpenStyleHitInReader,
+                OnOpenStyleHitInGallery,
+                OnFilterStyleAuthorInGallery,
+                OnRevealStyleHitInExplorer);
+            if (loadPreviews)
+            {
+                card.LoadPreviewOnBackground();
+            }
+            StyleHits.Add(card);
+        }
+
+        HasStyleResults = StyleHits.Count > 0;
+        StyleSectionSummaryText = GroupStyleByAuthor
+            ? $"依作者彙整 {StyleHits.Count} 位代表作（共命中 {_rawStyleHits.Count} 本）"
+            : $"顯示全部 {StyleHits.Count} 本相似畫風作品";
     }
 
     private void ClearHitCards()
     {
         foreach (var card in SearchHits) card.Dispose();
         SearchHits.Clear();
+    }
+
+    private void ClearStyleCards()
+    {
+        foreach (var card in StyleHits) card.Dispose();
+        StyleHits.Clear();
     }
 
     private void OnOpenHitInReader(VisualSearchHitCardVm card)
@@ -541,20 +854,30 @@ public sealed partial class VisualSearchPageViewModel : ViewModelBase, IDisposab
         }
     }
 
-    internal void OnOpenHitInGallery(VisualSearchHitCardVm card)
+    private void OnOpenStyleHitInReader(VisualStyleHitCardVm card)
     {
-        if (_disposed)
+        if (!_readerLauncher.OpenInReaderAtPage(
+                card.Meta.MangaPath,
+                0,
+                highlightBox: null,
+                card.DisplayTitle,
+                card.AuthorName == "未登錄作者" ? null : card.AuthorName,
+                onReaderClosed: null,
+                out var error))
         {
-            return;
+            _dataContext.TryShowToast("無法開啟閱讀器", error ?? card.Meta.MangaPath, NotificationType.Warning);
         }
+    }
 
-        var parentDir = Path.GetDirectoryName(card.Meta.MangaPath);
-        if (!string.IsNullOrWhiteSpace(parentDir) && Directory.Exists(parentDir))
-        {
-            OpenFolderInGalleryRequested?.Invoke(parentDir, card.Meta.MangaPath);
-            return;
-        }
+    internal void OnOpenHitInGallery(VisualSearchHitCardVm card)
+        => NavigateToWorkOrAuthorInGallery(card.Meta.MangaPath, card.AuthorName);
 
+    private void OnOpenStyleHitInGallery(VisualStyleHitCardVm card)
+        => NavigateToWorkOrAuthorInGallery(card.Meta.MangaPath, card.AuthorName);
+
+    private void OnFilterStyleAuthorInGallery(VisualStyleHitCardVm card)
+    {
+        if (_disposed) return;
         if (!string.IsNullOrWhiteSpace(card.AuthorName) &&
             !string.Equals(card.AuthorName, "未登錄作者", StringComparison.Ordinal))
         {
@@ -562,15 +885,45 @@ public sealed partial class VisualSearchPageViewModel : ViewModelBase, IDisposab
             OpenInGalleryRequested?.Invoke($"artist:\"{escaped}\"");
             return;
         }
+        NavigateToWorkOrAuthorInGallery(card.Meta.MangaPath, card.AuthorName);
+    }
 
-        _dataContext.TryShowToast("無法定位作品集", card.Meta.MangaPath, NotificationType.Warning);
+    private void NavigateToWorkOrAuthorInGallery(string mangaPath, string? authorName)
+    {
+        if (_disposed)
+        {
+            return;
+        }
+
+        var parentDir = Path.GetDirectoryName(mangaPath);
+        if (!string.IsNullOrWhiteSpace(parentDir) && Directory.Exists(parentDir))
+        {
+            OpenFolderInGalleryRequested?.Invoke(parentDir, mangaPath);
+            return;
+        }
+
+        if (!string.IsNullOrWhiteSpace(authorName) &&
+            !string.Equals(authorName, "未登錄作者", StringComparison.Ordinal))
+        {
+            var escaped = authorName.Replace("\"", "\\\"");
+            OpenInGalleryRequested?.Invoke($"artist:\"{escaped}\"");
+            return;
+        }
+
+        _dataContext.TryShowToast("無法定位作品集", mangaPath, NotificationType.Warning);
     }
 
     private void OnRevealHitInExplorer(VisualSearchHitCardVm card)
+        => RevealPathInExplorer(card.Meta.MangaPath);
+
+    private void OnRevealStyleHitInExplorer(VisualStyleHitCardVm card)
+        => RevealPathInExplorer(card.Meta.MangaPath);
+
+    private void RevealPathInExplorer(string path)
     {
-        if (!_externalLauncher.RevealInFileExplorer(card.Meta.MangaPath, out var error))
+        if (!_externalLauncher.RevealInFileExplorer(path, out var error))
         {
-            _dataContext.TryShowToast("無法開啟檔案總管", error ?? card.Meta.MangaPath, NotificationType.Warning);
+            _dataContext.TryShowToast("無法開啟檔案總管", error ?? path, NotificationType.Warning);
         }
     }
 
@@ -598,8 +951,11 @@ public sealed partial class VisualSearchPageViewModel : ViewModelBase, IDisposab
             string headPart = summary.HeadBackfilledComics > 0
                 ? $" · 補建頭像 {summary.HeadBackfilledComics} 本"
                 : "";
+            string stylePart = summary.StyleBackfilledComics > 0
+                ? $" · 補建畫風 {summary.StyleBackfilledComics} 本"
+                : "";
             ProgressStatusText =
-                $"{statusPrefix}：新增 {summary.IndexedComics} 本{headPart}（{summary.TotalPages:N0} 頁 / +{summary.TotalVectorsAdded:N0} 向量）· " +
+                $"{statusPrefix}：新增 {summary.IndexedComics} 本{headPart}{stylePart}（{summary.TotalPages:N0} 頁 / +{summary.TotalVectorsAdded:N0} 向量）· " +
                 $"搬移 {summary.MovedComics} · 清理 {summary.DeletedComics} · 略過 {summary.SkippedUnchanged} · {summary.ElapsedSeconds:F1}s（VRAM 已歸零）";
 
             _dataContext.TryShowToast(
@@ -647,6 +1003,8 @@ public sealed partial class VisualSearchPageViewModel : ViewModelBase, IDisposab
         _hostService.RunningStateChanged -= OnHostRunningChanged;
         DisposeSearchEngine();
         ClearHitCards();
+        _rawStyleHits.Clear();
+        ClearStyleCards();
         QueryPreviewBitmap?.Dispose();
         QueryPreviewBitmap = null;
         _searchGate.Dispose();

@@ -180,6 +180,90 @@ public static class VisualComicReader
         }
     }
 
+    /// <summary>
+    /// 計算代表性抽樣頁索引（固定包含封面第 1 頁、第 2 頁與均勻分佈內頁），供畫風補建跳過非抽樣頁以節省 I/O 與解碼耗時。
+    /// </summary>
+    public static IReadOnlyList<int> SelectSamplePageIndices(int totalCount, int maxSamples = 8)
+    {
+        if (totalCount <= 0 || maxSamples <= 0) return [];
+        if (totalCount <= maxSamples)
+        {
+            return Enumerable.Range(0, totalCount).ToArray();
+        }
+
+        var selected = new SortedSet<int> { 0 };
+        if (maxSamples >= 2 && totalCount > 1)
+        {
+            selected.Add(1);
+        }
+
+        int remainingSlots = maxSamples - selected.Count;
+        if (remainingSlots > 0 && totalCount > 2)
+        {
+            int start = 2;
+            int end = totalCount - 1;
+            int span = end - start;
+            for (int i = 0; i < remainingSlots; i++)
+            {
+                int idx = remainingSlots == 1
+                    ? start + span / 2
+                    : start + (int)Math.Round(span * (double)i / (remainingSlots - 1));
+                selected.Add(Math.Clamp(idx, 0, totalCount - 1));
+            }
+        }
+
+        return selected.ToArray();
+    }
+
+    public static IEnumerable<RawComicPage> StreamSampleRawPages(long mangaId, VisualComicItem item, int maxSamples = 8, CancellationToken ct = default)
+    {
+        if (item.IsDirectory)
+        {
+            var files = Directory.GetFiles(item.Path)
+                .Where(f => ImageExts.Contains(Path.GetExtension(f)))
+                .OrderBy(f => f, VisualNaturalStringComparer.Instance)
+                .ToList();
+
+            foreach (int idx in SelectSamplePageIndices(files.Count, maxSamples))
+            {
+                ct.ThrowIfCancellationRequested();
+                byte[]? bytes = null;
+                try { bytes = File.ReadAllBytes(files[idx]); } catch { }
+                if (bytes is { Length: > 0 })
+                    yield return new RawComicPage(mangaId, idx + 1, Path.GetFileName(files[idx]), bytes);
+            }
+            yield break;
+        }
+
+        IArchive? archive = null;
+        try { archive = ArchiveOpenHelper.OpenArchive(item.Path); } catch { yield break; }
+
+        using (archive)
+        {
+            var entries = archive.Entries
+                .Where(e => !e.IsDirectory && !string.IsNullOrEmpty(e.Key) && ImageExts.Contains(Path.GetExtension(e.Key)))
+                .OrderBy(e => e.Key, VisualNaturalStringComparer.Instance)
+                .ToList();
+
+            foreach (int idx in SelectSamplePageIndices(entries.Count, maxSamples))
+            {
+                ct.ThrowIfCancellationRequested();
+                var entry = entries[idx];
+                byte[]? bytes = null;
+                try
+                {
+                    using var es = entry.OpenEntryStream();
+                    using var ms = new MemoryStream(entry.Size > 0 && entry.Size < int.MaxValue ? (int)entry.Size : 65536);
+                    es.CopyTo(ms);
+                    bytes = ms.ToArray();
+                }
+                catch { }
+                if (bytes is { Length: > 0 })
+                    yield return new RawComicPage(mangaId, idx + 1, entry.Key!, bytes);
+            }
+        }
+    }
+
     public static SKImage? LoadSinglePageImage(string mangaPath, string entryName)
     {
         try

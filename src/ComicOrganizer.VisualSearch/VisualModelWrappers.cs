@@ -12,6 +12,12 @@ public enum VisualRegionKind
     Head = 2,
 }
 
+public enum VisualStyleVariant
+{
+    Color = 0,
+    Grayscale = 1,
+}
+
 public readonly record struct VisualPanelBox(float X, float Y, float W, float H, float Confidence, int ClassId)
 {
     public float Area => W * H;
@@ -116,18 +122,77 @@ public static class VisualImagePreprocess
     private static readonly float[] ImageNetMean = [0.485f, 0.456f, 0.406f];
     private static readonly float[] ImageNetStd = [0.229f, 0.224f, 0.225f];
     private static readonly SKSamplingOptions LinearSampling = new(SKFilterMode.Linear, SKMipmapMode.None);
+    private static readonly SKSamplingOptions BicubicSampling = new(SKCubicResampler.Mitchell);
 
     /// <summary>
     /// 一步完成「裁切 + 縮放 + 零配置 GetPixelSpan CHW 正規化」。
     /// </summary>
     public static float[] CreateCropNormalizedChw(SKImage srcImage, SKRect srcRect, int targetSize)
+        => RenderRectToNormalizedChw(srcImage, srcRect, targetSize, LinearSampling, toGrayscale: false);
+
+    /// <summary>
+    /// Kaloscope 3.0 專用前處理：嚴格維持比例（取區域內置中正方形，等效於短邊縮放至 targetSize 後置中裁切，絕不拉伸變形），
+    /// 支援原色與灰階雙通道表示。
+    /// </summary>
+    public static float[] CreateStyleCenterCropNormalizedChw(
+        SKImage srcImage,
+        SKRect? regionRect = null,
+        int targetSize = 512,
+        bool toGrayscale = false)
+    {
+        var r = regionRect ?? new SKRect(0, 0, srcImage.Width, srcImage.Height);
+        float w = Math.Max(1f, r.Width);
+        float h = Math.Max(1f, r.Height);
+        float side = Math.Min(w, h);
+        float cx = r.Left + w * 0.5f;
+        float cy = r.Top + h * 0.5f;
+        var square = new SKRect(
+            cx - side * 0.5f,
+            cy - side * 0.5f,
+            cx + side * 0.5f,
+            cy + side * 0.5f);
+        return RenderRectToNormalizedChw(srcImage, square, targetSize, BicubicSampling, toGrayscale);
+    }
+
+    /// <summary>判斷查詢圖片是否已為黑白／灰階圖（供查詢端決定是否只需執行單路推論）。</summary>
+    public static bool IsGrayscaleBitmap(SKBitmap bmp)
+    {
+        int w = bmp.Width;
+        int h = bmp.Height;
+        if (w <= 0 || h <= 0) return false;
+
+        var pixels = bmp.Pixels;
+        int stepX = Math.Max(1, w / 24);
+        int stepY = Math.Max(1, h / 24);
+        int total = 0;
+        int gray = 0;
+        for (int y = 0; y < h; y += stepY)
+        {
+            int rowOffset = y * w;
+            for (int x = 0; x < w; x += stepX)
+            {
+                var c = pixels[rowOffset + x];
+                int diff = Math.Max(Math.Abs(c.Red - c.Green), Math.Max(Math.Abs(c.Green - c.Blue), Math.Abs(c.Red - c.Blue)));
+                if (diff <= 8) gray++;
+                total++;
+            }
+        }
+        return total > 0 && (double)gray / total >= 0.98;
+    }
+
+    private static float[] RenderRectToNormalizedChw(
+        SKImage srcImage,
+        SKRect srcRect,
+        int targetSize,
+        SKSamplingOptions sampling,
+        bool toGrayscale)
     {
         var info = new SKImageInfo(targetSize, targetSize, SKColorType.Rgba8888, SKAlphaType.Opaque);
         using var dst = new SKBitmap(info);
         using (var canvas = new SKCanvas(dst))
         {
             canvas.Clear(SKColors.White);
-            canvas.DrawImage(srcImage, srcRect, new SKRect(0, 0, targetSize, targetSize), LinearSampling);
+            canvas.DrawImage(srcImage, srcRect, new SKRect(0, 0, targetSize, targetSize), sampling);
         }
 
         var span = dst.GetPixelSpan();
@@ -140,9 +205,19 @@ public static class VisualImagePreprocess
         for (int i = 0; i < hw; i++)
         {
             int p = i * 4;
-            outBuf[i] = (span[p] * inv255 - m0) * invS0;
-            outBuf[hw + i] = (span[p + 1] * inv255 - m1) * invS1;
-            outBuf[2 * hw + i] = (span[p + 2] * inv255 - m2) * invS2;
+            if (toGrayscale)
+            {
+                float lum = (0.299f * span[p] + 0.587f * span[p + 1] + 0.114f * span[p + 2]) * inv255;
+                outBuf[i] = (lum - m0) * invS0;
+                outBuf[hw + i] = (lum - m1) * invS1;
+                outBuf[2 * hw + i] = (lum - m2) * invS2;
+            }
+            else
+            {
+                outBuf[i] = (span[p] * inv255 - m0) * invS0;
+                outBuf[hw + i] = (span[p + 1] * inv255 - m1) * invS1;
+                outBuf[2 * hw + i] = (span[p + 2] * inv255 - m2) * invS2;
+            }
         }
         return outBuf;
     }
@@ -297,22 +372,20 @@ public sealed class YoloPanelDetector : IPanelDetector
     public void Dispose() => _session.Dispose();
 }
 
-public sealed class SscdFeatureEmbedder : IVisualEmbedder
+/// <summary>共用 ONNX 圖像向量編碼器基底（批次 NCHW 推論與 L2 正規化）。</summary>
+public abstract class OnnxImageEmbedder : IVisualEmbedder
 {
-    public const int DefaultInputSize = 288;
-    public const int DefaultDimensions = 512;
-
     private readonly InferenceSession _session;
     private readonly string _inputName;
 
     public int InputSize { get; }
     public int Dimensions { get; }
 
-    public SscdFeatureEmbedder(
+    protected OnnxImageEmbedder(
         string modelPath,
         bool useDirectMl,
-        int inputSize = DefaultInputSize,
-        int dimensions = DefaultDimensions)
+        int inputSize,
+        int dimensions)
     {
         VisualNativeLoader.EnsureLoaded();
         InputSize = inputSize;
@@ -357,4 +430,34 @@ public sealed class SscdFeatureEmbedder : IVisualEmbedder
     }
 
     public void Dispose() => _session.Dispose();
+}
+
+public sealed class SscdFeatureEmbedder : OnnxImageEmbedder
+{
+    public const int DefaultInputSize = 288;
+    public const int DefaultDimensions = 512;
+
+    public SscdFeatureEmbedder(
+        string modelPath,
+        bool useDirectMl,
+        int inputSize = DefaultInputSize,
+        int dimensions = DefaultDimensions)
+        : base(modelPath, useDirectMl, inputSize, dimensions)
+    {
+    }
+}
+
+public sealed class KaloscopeStyleEmbedder : OnnxImageEmbedder
+{
+    public const int DefaultInputSize = 512;
+    public const int DefaultDimensions = 256;
+
+    public KaloscopeStyleEmbedder(
+        string modelPath,
+        bool useDirectMl,
+        int inputSize = DefaultInputSize,
+        int dimensions = DefaultDimensions)
+        : base(modelPath, useDirectMl, inputSize, dimensions)
+    {
+    }
 }

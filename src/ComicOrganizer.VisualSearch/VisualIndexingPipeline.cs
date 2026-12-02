@@ -26,20 +26,25 @@ public sealed record VisualSyncSummary(
     int TotalVectorsAdded,
     bool WasCancelled,
     double ElapsedSeconds,
-    int HeadBackfilledComics = 0);
+    int HeadBackfilledComics = 0,
+    int StyleBackfilledComics = 0);
 
 /// <summary>
 /// 視覺索引建庫與增量同步管線：
 /// 支援新作者／新漫畫追加、XxHash3 指紋搬移偵測（零重算更新路徑）、已刪除清理、
-/// 分片寫入、6 核心並行解碼、優雅中斷續建，以及方案 B 角色頭像向量增量補建（Backfill）。
+/// 分片寫入、多核心並行解碼、優雅中斷續建、方案 B 角色頭像補建與 Kaloscope 3.0 人物畫風雙向量補建。
 /// </summary>
 public sealed class VisualIndexingPipeline
 {
+    private const int MaxStyleCropsPerComic = 8;
+
     private readonly VisualSearchPaths _paths;
     private readonly Func<IPanelDetector?> _panelDetectorFactory;
     private readonly Func<IPanelDetector?> _headDetectorFactory;
     private readonly Func<IVisualEmbedder> _embedderFactory;
+    private readonly Func<IVisualEmbedder?> _styleEmbedderFactory;
     private readonly bool _enableHeadIndex;
+    private readonly bool _enableStyleIndex;
     private readonly int _batchSize;
     private readonly int _maxVectorsPerShard;
     private readonly int _checkpointComicInterval;
@@ -50,7 +55,8 @@ public sealed class VisualIndexingPipeline
         int batchSize = 32,
         int maxVectorsPerShard = ShardedVectorStore.DefaultMaxVectorsPerShard,
         int checkpointComicInterval = 20,
-        bool enableHeadIndex = false)
+        bool enableHeadIndex = false,
+        bool enableStyleIndex = false)
         : this(
             paths,
             () => new YoloPanelDetector(paths.PanelModelPath, useDirectMl),
@@ -61,6 +67,10 @@ public sealed class VisualIndexingPipeline
             enableHeadIndex,
             () => enableHeadIndex && paths.IsHeadModelReady()
                 ? new YoloPanelDetector(paths.HeadModelPath, useDirectMl)
+                : null,
+            enableStyleIndex,
+            () => enableStyleIndex && paths.IsStyleModelReady()
+                ? new KaloscopeStyleEmbedder(paths.StyleModelPath, useDirectMl)
                 : null)
     {
     }
@@ -76,13 +86,17 @@ public sealed class VisualIndexingPipeline
         int maxVectorsPerShard = ShardedVectorStore.DefaultMaxVectorsPerShard,
         int checkpointComicInterval = 20,
         bool enableHeadIndex = false,
-        Func<IPanelDetector?>? headDetectorFactory = null)
+        Func<IPanelDetector?>? headDetectorFactory = null,
+        bool enableStyleIndex = false,
+        Func<IVisualEmbedder?>? styleEmbedderFactory = null)
     {
         _paths = paths;
         _panelDetectorFactory = panelDetectorFactory;
         _headDetectorFactory = headDetectorFactory ?? (() => null);
         _embedderFactory = embedderFactory;
         _enableHeadIndex = enableHeadIndex;
+        _enableStyleIndex = enableStyleIndex;
+        _styleEmbedderFactory = styleEmbedderFactory ?? (() => null);
         _batchSize = Math.Max(1, batchSize);
         _maxVectorsPerShard = Math.Max(1, maxVectorsPerShard);
         _checkpointComicInterval = Math.Max(1, checkpointComicInterval);
@@ -92,6 +106,8 @@ public sealed class VisualIndexingPipeline
     {
         FullIndex = 0,
         HeadBackfillOnly = 1,
+        StyleBackfillOnly = 2,
+        HeadAndStyleBackfill = 3,
     }
 
     private sealed record QueuedComicWork(
@@ -105,6 +121,8 @@ public sealed class VisualIndexingPipeline
         string Fingerprint,
         long MangaId,
         ComicWorkMode Mode,
+        bool HasExistingHeadIndex,
+        bool HasExistingStyleIndex,
         Dictionary<int, List<VisualPanelBox>>? ExistingPanelsByPage);
 
     private sealed record PreparedPage(
@@ -127,6 +145,11 @@ public sealed class VisualIndexingPipeline
         float Y,
         float W,
         float H,
+        float[] ChwData);
+
+    private sealed record PendingStyleTensor(
+        long MangaId,
+        VisualStyleVariant Variant,
         float[] ChwData);
 
     private sealed record EmbeddedItem(
@@ -168,8 +191,15 @@ public sealed class VisualIndexingPipeline
         using var vectorStore = new ShardedVectorStore(_paths, embedder.Dimensions, readOnlyMmap: false, _maxVectorsPerShard);
         using var headDetector = _enableHeadIndex ? _headDetectorFactory() : null;
         bool headIndexActive = _enableHeadIndex && headDetector != null;
+        using var styleEmbedder = _enableStyleIndex ? _styleEmbedderFactory() : null;
+        bool styleIndexActive = _enableStyleIndex && styleEmbedder != null;
+        using var styleStore = styleIndexActive
+            ? new ShardedVectorStore(_paths, styleEmbedder!.Dimensions, readOnlyMmap: false, _maxVectorsPerShard, shardPrefix: "style")
+            : (_paths.HasAnyStyleShard()
+                ? new ShardedVectorStore(_paths, KaloscopeStyleEmbedder.DefaultDimensions, readOnlyMmap: false, _maxVectorsPerShard, shardPrefix: "style")
+                : null);
 
-        // 1. 先比對指紋：分類為「未變動 / 搬移改名 / 僅補建人頭 / 內容變更 / 全新作品」
+        // 1. 先比對指紋：分類為「未變動 / 搬移改名 / 僅補建人頭 / 僅補建畫風 / 內容變更 / 全新作品」
         var workQueue = new List<QueuedComicWork>();
         var presentPaths = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
         int skipped = 0;
@@ -177,6 +207,15 @@ public sealed class VisualIndexingPipeline
         int deleted = 0;
 
         progress?.Report(new VisualIndexProgress("正在比對檔案指紋…", 0, discovered.Count, 0, 0, 0, 0, 0, ""));
+
+        static ComicWorkMode? ResolveBackfillMode(bool needHead, bool needStyle)
+            => (needHead, needStyle) switch
+            {
+                (true, true) => ComicWorkMode.HeadAndStyleBackfill,
+                (true, false) => ComicWorkMode.HeadBackfillOnly,
+                (false, true) => ComicWorkMode.StyleBackfillOnly,
+                _ => null,
+            };
 
         foreach (var comic in discovered)
         {
@@ -189,9 +228,12 @@ public sealed class VisualIndexingPipeline
             {
                 if (string.Equals(byPath.Fingerprint, fp, StringComparison.Ordinal))
                 {
-                    if (headIndexActive && !byPath.HasHeadIndex)
+                    var backfill = ResolveBackfillMode(
+                        headIndexActive && !byPath.HasHeadIndex,
+                        styleIndexActive && !byPath.HasStyleIndex);
+                    if (backfill.HasValue)
                     {
-                        workQueue.Add(new QueuedComicWork(comic, fp, byPath.Id, ComicWorkMode.HeadBackfillOnly));
+                        workQueue.Add(new QueuedComicWork(comic, fp, byPath.Id, backfill.Value));
                     }
                     else
                     {
@@ -212,9 +254,12 @@ public sealed class VisualIndexingPipeline
                 db.UpdateMangaLocation(orphanMatch.Id, comic.Path, comic.Title);
                 presentPaths.Add(comic.Path);
                 moved++;
-                if (headIndexActive && !orphanMatch.HasHeadIndex)
+                var backfill = ResolveBackfillMode(
+                    headIndexActive && !orphanMatch.HasHeadIndex,
+                    styleIndexActive && !orphanMatch.HasStyleIndex);
+                if (backfill.HasValue)
                 {
-                    workQueue.Add(new QueuedComicWork(comic, fp, orphanMatch.Id, ComicWorkMode.HeadBackfillOnly));
+                    workQueue.Add(new QueuedComicWork(comic, fp, orphanMatch.Id, backfill.Value));
                 }
                 continue;
             }
@@ -232,6 +277,14 @@ public sealed class VisualIndexingPipeline
                 if (presentPaths.Contains(indexed.Path)) continue;
                 if (File.Exists(indexed.Path) || Directory.Exists(indexed.Path)) continue;
 
+                var removedStyleVecs = db.MarkMangaStyleVectorsDeleted(indexed.Id, removeRows: true);
+                if (styleStore != null)
+                {
+                    foreach (var (vecId, shardId) in removedStyleVecs)
+                    {
+                        styleStore.Remove(shardId, (ulong)vecId);
+                    }
+                }
                 var removedVecs = db.MarkMangaVectorsDeleted(indexed.Id, removeMangaRow: true);
                 foreach (var (vecId, shardId) in removedVecs)
                 {
@@ -244,14 +297,16 @@ public sealed class VisualIndexingPipeline
         if (workQueue.Count == 0)
         {
             vectorStore.SaveDirtyShards();
+            styleStore?.SaveDirtyShards();
             sw.Stop();
             progress?.Report(new VisualIndexProgress("索引已為最新狀態", 0, 0, 0, 0, moved, deleted, skipped, ""));
-            return new VisualSyncSummary(discovered.Count, 0, skipped, moved, deleted, 0, 0, false, sw.Elapsed.TotalSeconds, 0);
+            return new VisualSyncSummary(discovered.Count, 0, skipped, moved, deleted, 0, 0, false, sw.Elapsed.TotalSeconds, 0, 0);
         }
 
         // 3. 逐批處理待建庫作品（每完成 _checkpointComicInterval 本就落盤一次，確保優雅中斷可無縫續建）
         int indexedComics = 0;
         int headBackfilledComics = 0;
+        int styleBackfilledComics = 0;
         int totalPages = 0;
         int totalVectorsAdded = 0;
         bool wasCancelled = false;
@@ -272,9 +327,11 @@ public sealed class VisualIndexingPipeline
                 chunk,
                 db,
                 vectorStore,
+                styleStore,
                 detector,
                 headDetector,
                 embedder,
+                styleEmbedder,
                 offset,
                 workQueue.Count,
                 moved,
@@ -287,9 +344,11 @@ public sealed class VisualIndexingPipeline
 
             indexedComics += chunkStats.FullIndexed;
             headBackfilledComics += chunkStats.HeadBackfilled;
+            styleBackfilledComics += chunkStats.StyleBackfilled;
             totalPages += chunkStats.Pages;
             totalVectorsAdded += chunkStats.Vectors;
             vectorStore.SaveDirtyShards();
+            styleStore?.SaveDirtyShards();
 
             if (chunkStats.Cancelled)
             {
@@ -301,7 +360,7 @@ public sealed class VisualIndexingPipeline
         sw.Stop();
         progress?.Report(new VisualIndexProgress(
             wasCancelled ? "已安全中斷並保存進度" : "增量建庫完成",
-            indexedComics + headBackfilledComics,
+            indexedComics + headBackfilledComics + styleBackfilledComics,
             workQueue.Count,
             totalPages,
             totalVectorsAdded,
@@ -320,16 +379,19 @@ public sealed class VisualIndexingPipeline
             totalVectorsAdded,
             wasCancelled,
             sw.Elapsed.TotalSeconds,
-            headBackfilledComics);
+            headBackfilledComics,
+            styleBackfilledComics);
     }
 
-    private async Task<(int FullIndexed, int HeadBackfilled, int Pages, int Vectors, bool Cancelled)> IndexChunkAsync(
+    private async Task<(int FullIndexed, int HeadBackfilled, int StyleBackfilled, int Pages, int Vectors, bool Cancelled)> IndexChunkAsync(
         List<QueuedComicWork> chunk,
         VisualIndexDatabase db,
         ShardedVectorStore vectorStore,
+        ShardedVectorStore? styleStore,
         IPanelDetector? detector,
         IPanelDetector? headDetector,
         IVisualEmbedder embedder,
+        IVisualEmbedder? styleEmbedder,
         int baseDoneComics,
         int totalTargetComics,
         int moved,
@@ -341,24 +403,46 @@ public sealed class VisualIndexingPipeline
         CancellationToken ct)
     {
         // 先建立待處理作品清單：
-        // - FullIndex：若為換版則標記刪除舊向量，暫存 __PENDING__ 指紋
-        // - HeadBackfillOnly：保留既有整頁與分鏡向量，預先讀出既有分鏡框供去重
+        // - FullIndex：若為換版則標記刪除舊分鏡與舊畫風向量，暫存 __PENDING__ 指紋
+        // - Backfill 模式：保留既有分鏡索引，依需求預先清理殘留的人頭／畫風向量
         var preparedWork = new List<PreparedComicWork>(chunk.Count);
         var preparedByMangaId = new Dictionary<long, PreparedComicWork>(chunk.Count);
         foreach (var q in chunk)
         {
-            if (q.Mode == ComicWorkMode.HeadBackfillOnly && q.ExistingMangaId.HasValue)
+            if (q.Mode != ComicWorkMode.FullIndex && q.ExistingMangaId.HasValue)
             {
                 long mangaId = q.ExistingMangaId.Value;
-                // 若上次補建人頭中途異常殘留，先清除殘留人頭向量再補
-                var staleHeads = db.MarkMangaHeadVectorsDeleted(mangaId);
-                foreach (var (vecId, shardId) in staleHeads)
+                var existingRec = db.GetMangaByPath(q.Item.Path);
+                bool hasHead = existingRec?.HasHeadIndex ?? false;
+                bool hasStyle = existingRec?.HasStyleIndex ?? false;
+
+                if (q.Mode is ComicWorkMode.HeadBackfillOnly or ComicWorkMode.HeadAndStyleBackfill)
                 {
-                    vectorStore.Remove(shardId, (ulong)vecId);
+                    var staleHeads = db.MarkMangaHeadVectorsDeleted(mangaId);
+                    foreach (var (vecId, shardId) in staleHeads)
+                    {
+                        vectorStore.Remove(shardId, (ulong)vecId);
+                    }
+                    hasHead = false;
                 }
 
-                var existingPanels = db.GetPanelBoxesForManga(mangaId);
-                var pw = new PreparedComicWork(q.Item, q.Fingerprint, mangaId, ComicWorkMode.HeadBackfillOnly, existingPanels);
+                if (q.Mode is ComicWorkMode.StyleBackfillOnly or ComicWorkMode.HeadAndStyleBackfill)
+                {
+                    var staleStyles = db.MarkMangaStyleVectorsDeleted(mangaId, removeRows: false);
+                    if (styleStore != null)
+                    {
+                        foreach (var (vecId, shardId) in staleStyles)
+                        {
+                            styleStore.Remove(shardId, (ulong)vecId);
+                        }
+                    }
+                    hasStyle = false;
+                }
+
+                Dictionary<int, List<VisualPanelBox>>? existingPanels = q.Mode == ComicWorkMode.StyleBackfillOnly
+                    ? null
+                    : db.GetPanelBoxesForManga(mangaId);
+                var pw = new PreparedComicWork(q.Item, q.Fingerprint, mangaId, q.Mode, hasHead, hasStyle, existingPanels);
                 preparedWork.Add(pw);
                 preparedByMangaId[mangaId] = pw;
             }
@@ -366,6 +450,14 @@ public sealed class VisualIndexingPipeline
             {
                 if (q.ExistingMangaId.HasValue)
                 {
+                    var oldStyles = db.MarkMangaStyleVectorsDeleted(q.ExistingMangaId.Value, removeRows: false);
+                    if (styleStore != null)
+                    {
+                        foreach (var (vecId, shardId) in oldStyles)
+                        {
+                            styleStore.Remove(shardId, (ulong)vecId);
+                        }
+                    }
                     var oldVecs = db.MarkMangaVectorsDeleted(q.ExistingMangaId.Value, removeMangaRow: false);
                     foreach (var (vecId, shardId) in oldVecs)
                     {
@@ -373,8 +465,8 @@ public sealed class VisualIndexingPipeline
                     }
                 }
                 // 先暫存空白指紋，待該本全部向量寫入完成後再寫入正式指紋，確保中斷時未完成本下次會自動重跑
-                long mangaId = db.UpsertManga(q.Item.Path, q.Item.Title, "__PENDING__", pageCount: 0, hasHeadIndex: false);
-                var pw = new PreparedComicWork(q.Item, q.Fingerprint, mangaId, ComicWorkMode.FullIndex, null);
+                long mangaId = db.UpsertManga(q.Item.Path, q.Item.Title, "__PENDING__", pageCount: 0, hasHeadIndex: false, hasStyleIndex: false);
+                var pw = new PreparedComicWork(q.Item, q.Fingerprint, mangaId, ComicWorkMode.FullIndex, false, false, null);
                 preparedWork.Add(pw);
                 preparedByMangaId[mangaId] = pw;
             }
@@ -405,8 +497,9 @@ public sealed class VisualIndexingPipeline
         bool cancelled = false;
         var pagesPerManga = new ConcurrentDictionary<long, int>();
         var completedMangaIds = new ConcurrentBag<long>();
+        var styleVectorsByManga = new Dictionary<long, (List<float[]> Color, List<float[]> Gray)>();
 
-        // Stage 1a: I/O 串流解壓
+        // Stage 1a: I/O 串流解壓（StyleBackfillOnly 僅抽樣最多 8 頁，極速補建）
         var ioTask = Task.Run(async () =>
         {
             try
@@ -419,7 +512,11 @@ public sealed class VisualIndexingPipeline
                         break;
                     }
                     int pages = 0;
-                    foreach (var raw in VisualComicReader.StreamRawPages(pw.MangaId, pw.Item, ct))
+                    var rawStream = pw.Mode == ComicWorkMode.StyleBackfillOnly
+                        ? VisualComicReader.StreamSampleRawPages(pw.MangaId, pw.Item, MaxStyleCropsPerComic, ct)
+                        : VisualComicReader.StreamRawPages(pw.MangaId, pw.Item, ct);
+
+                    foreach (var raw in rawStream)
                     {
                         pages++;
                         Interlocked.Increment(ref chunkPages);
@@ -428,8 +525,15 @@ public sealed class VisualIndexingPipeline
                     pagesPerManga[pw.MangaId] = pages;
                     completedMangaIds.Add(pw.MangaId);
                     int doneNow = Interlocked.Increment(ref completedComicsCount);
+                    string phaseText = pw.Mode switch
+                    {
+                        ComicWorkMode.StyleBackfillOnly => "正在增量補建人物畫風索引…",
+                        ComicWorkMode.HeadBackfillOnly => "正在增量補建頭像索引…",
+                        ComicWorkMode.HeadAndStyleBackfill => "正在補建頭像與畫風索引…",
+                        _ => "正在建立視覺索引…",
+                    };
                     progress?.Report(new VisualIndexProgress(
-                        pw.Mode == ComicWorkMode.HeadBackfillOnly ? "正在增量補建頭像索引…" : "正在建立視覺索引…",
+                        phaseText,
                         baseDoneComics + doneNow,
                         totalTargetComics,
                         basePages + chunkPages,
@@ -465,9 +569,12 @@ public sealed class VisualIndexingPipeline
                     img = SKImage.FromBitmap(bmp);
 
                     var mode = preparedByMangaId[raw.MangaId].Mode;
-                    bool prepareYolo = mode == ComicWorkMode.HeadBackfillOnly
-                        ? headDetector != null
-                        : needYoloFrame;
+                    bool prepareYolo = mode switch
+                    {
+                        ComicWorkMode.HeadBackfillOnly or ComicWorkMode.HeadAndStyleBackfill => headDetector != null,
+                        ComicWorkMode.StyleBackfillOnly => headDetector != null || detector != null,
+                        _ => needYoloFrame,
+                    };
                     PreparedYoloFrame? yoloIn = prepareYolo
                         ? VisualImagePreprocess.CreateYoloLetterbox(img, YoloPanelDetector.InputSize)
                         : null;
@@ -488,10 +595,12 @@ public sealed class VisualIndexingPipeline
             pageChannel.Writer.Complete();
         });
 
-        // Stage 2: GPU 分鏡／人頭偵測 + 並行一步裁切縮放 + 批次嵌入
+        // Stage 2: GPU 分鏡／人頭偵測 + 並行一步裁切縮放 + 批次嵌入（SSCD 與 Kaloscope 畫風並行處理）
         var gpuTask = Task.Run(async () =>
         {
             var pending = new List<PendingTensor>(_batchSize * 2);
+            var stylePending = new List<PendingStyleTensor>(_batchSize * 2);
+            var styleCropCounts = new Dictionary<long, int>();
 
             async Task FlushBatchAsync(bool forceAll)
             {
@@ -512,6 +621,36 @@ public sealed class VisualIndexingPipeline
                 }
             }
 
+            void FlushStyleBatch(bool forceAll)
+            {
+                if (styleEmbedder == null) return;
+                while (stylePending.Count >= _batchSize || (forceAll && stylePending.Count > 0))
+                {
+                    int take = Math.Min(_batchSize, stylePending.Count);
+                    var slice = stylePending.GetRange(0, take);
+                    stylePending.RemoveRange(0, take);
+
+                    var vecs = styleEmbedder.EmbedPreprocessedBatch(slice.Select(s => s.ChwData).ToList());
+                    for (int i = 0; i < take; i++)
+                    {
+                        var item = slice[i];
+                        if (!styleVectorsByManga.TryGetValue(item.MangaId, out var acc))
+                        {
+                            acc = ([], []);
+                            styleVectorsByManga[item.MangaId] = acc;
+                        }
+                        if (item.Variant == VisualStyleVariant.Grayscale)
+                        {
+                            acc.Gray.Add(vecs[i]);
+                        }
+                        else
+                        {
+                            acc.Color.Add(vecs[i]);
+                        }
+                    }
+                }
+            }
+
             try
             {
                 await foreach (var work in pageChannel.Reader.ReadAllAsync().ConfigureAwait(false))
@@ -520,7 +659,9 @@ public sealed class VisualIndexingPipeline
                     {
                         var img = work.Image;
                         var cropsToBuild = new List<(VisualRegionKind RegionKind, float X, float Y, float W, float H, SKRect Rect)>();
+                        IReadOnlyList<VisualPanelBox>? detectedPanels = null;
                         IReadOnlyList<VisualPanelBox>? panelBoxesForDedup = null;
+                        IReadOnlyList<VisualPanelBox>? detectedRawHeads = null;
 
                         if (work.Mode == ComicWorkMode.FullIndex)
                         {
@@ -531,6 +672,7 @@ public sealed class VisualIndexingPipeline
                                 var panels = detector.DetectPreprocessed(yIn)
                                     .Where(b => b.ClassId == 0)
                                     .ToList();
+                                detectedPanels = panels;
                                 panelBoxesForDedup = panels;
 
                                 foreach (var p in panels)
@@ -546,51 +688,90 @@ public sealed class VisualIndexingPipeline
                                 }
                             }
                         }
-                        else
+                        else if (work.Mode != ComicWorkMode.StyleBackfillOnly)
                         {
-                            // 僅補建人頭：直接沿用資料庫中已存的既有分鏡框做重疊去重，完全不重跑分鏡模型
+                            // 人頭補建：直接沿用資料庫中已存的既有分鏡框做重疊去重，完全不重跑分鏡模型
                             var existingByPage = preparedByMangaId[work.MangaId].ExistingPanelsByPage;
                             if (existingByPage != null && existingByPage.TryGetValue(work.PageNo, out var savedPanels))
                             {
                                 panelBoxesForDedup = savedPanels;
+                                detectedPanels = savedPanels;
                             }
                         }
 
                         if (headDetector != null && work.YoloInput is { } hyIn)
                         {
-                            var rawHeads = headDetector.DetectPreprocessed(
+                            detectedRawHeads = headDetector.DetectPreprocessed(
                                 hyIn,
                                 confThreshold: VisualHeadCropHelper.DefaultHeadConfThreshold,
                                 iouThreshold: VisualHeadCropHelper.DefaultHeadIouThreshold,
                                 minAreaRatio: VisualHeadCropHelper.DefaultHeadMinAreaRatio);
-                            var expandedHeads = VisualHeadCropHelper.ExpandAndFilterHeads(rawHeads, panelBoxesForDedup, img.Width, img.Height);
-                            foreach (var h in expandedHeads)
+                            if (work.Mode != ComicWorkMode.StyleBackfillOnly)
                             {
-                                cropsToBuild.Add((VisualRegionKind.Head, h.X, h.Y, h.W, h.H, h.Rect));
+                                var expandedHeads = VisualHeadCropHelper.ExpandAndFilterHeads(detectedRawHeads, panelBoxesForDedup, img.Width, img.Height);
+                                foreach (var h in expandedHeads)
+                                {
+                                    cropsToBuild.Add((VisualRegionKind.Head, h.X, h.Y, h.W, h.H, h.Rect));
+                                }
                             }
                         }
 
-                        if (cropsToBuild.Count == 0)
+                        if (work.Mode != ComicWorkMode.StyleBackfillOnly && cropsToBuild.Count > 0)
                         {
-                            continue;
+                            var built = new PendingTensor[cropsToBuild.Count];
+                            Parallel.For(0, cropsToBuild.Count, i =>
+                            {
+                                var c = cropsToBuild[i];
+                                var chw = VisualImagePreprocess.CreateCropNormalizedChw(img, c.Rect, embedder.InputSize);
+                                built[i] = new PendingTensor(work.MangaId, work.PageNo, work.EntryName, c.RegionKind, c.X, c.Y, c.W, c.H, chw);
+                            });
+
+                            pending.AddRange(built);
+                            if (pending.Count >= _batchSize)
+                            {
+                                await FlushBatchAsync(forceAll: false).ConfigureAwait(false);
+                            }
                         }
 
-                        var built = new PendingTensor[cropsToBuild.Count];
-                        Parallel.For(0, cropsToBuild.Count, i =>
+                        // 人物畫風抽樣收集（StyleBackfillOnly 已預先抽樣頁數；其他模式抽封面、第 2 頁與間隔頁，每本最多 MaxStyleCropsPerComic 裁切）
+                        if (styleEmbedder != null && work.Mode != ComicWorkMode.HeadBackfillOnly)
                         {
-                            var c = cropsToBuild[i];
-                            var chw = VisualImagePreprocess.CreateCropNormalizedChw(img, c.Rect, embedder.InputSize);
-                            built[i] = new PendingTensor(work.MangaId, work.PageNo, work.EntryName, c.RegionKind, c.X, c.Y, c.W, c.H, chw);
-                        });
+                            int existingStyleCount = styleCropCounts.GetValueOrDefault(work.MangaId, 0);
+                            bool pageEligible = work.Mode == ComicWorkMode.StyleBackfillOnly
+                                || work.PageNo == 1
+                                || work.PageNo == 2
+                                || (work.PageNo % 6 == 0);
 
-                        pending.AddRange(built);
-                        if (pending.Count >= _batchSize)
-                        {
-                            await FlushBatchAsync(forceAll: false).ConfigureAwait(false);
+                            if (existingStyleCount < MaxStyleCropsPerComic && pageEligible)
+                            {
+                                int budget = MaxStyleCropsPerComic - existingStyleCount;
+                                var styleRects = SelectStyleCropRects(img, work.PageNo, detectedRawHeads, detectedPanels, budget);
+                                if (styleRects.Count > 0)
+                                {
+                                    var styleItems = new PendingStyleTensor[styleRects.Count * 2];
+                                    Parallel.For(0, styleRects.Count, i =>
+                                    {
+                                        var rect = styleRects[i];
+                                        var colorChw = VisualImagePreprocess.CreateStyleCenterCropNormalizedChw(
+                                            img, rect, styleEmbedder.InputSize, toGrayscale: false);
+                                        var grayChw = VisualImagePreprocess.CreateStyleCenterCropNormalizedChw(
+                                            img, rect, styleEmbedder.InputSize, toGrayscale: true);
+                                        styleItems[i * 2] = new PendingStyleTensor(work.MangaId, VisualStyleVariant.Color, colorChw);
+                                        styleItems[i * 2 + 1] = new PendingStyleTensor(work.MangaId, VisualStyleVariant.Grayscale, grayChw);
+                                    });
+                                    stylePending.AddRange(styleItems);
+                                    styleCropCounts[work.MangaId] = existingStyleCount + styleRects.Count;
+                                    if (stylePending.Count >= _batchSize)
+                                    {
+                                        FlushStyleBatch(forceAll: false);
+                                    }
+                                }
+                            }
                         }
                     }
                 }
                 await FlushBatchAsync(forceAll: true).ConfigureAwait(false);
+                FlushStyleBatch(forceAll: true);
             }
             finally
             {
@@ -620,74 +801,237 @@ public sealed class VisualIndexingPipeline
 
         await Task.WhenAll(ioTask, decodeCoordTask, gpuTask, dbTask).ConfigureAwait(false);
 
-        // 僅對已完整寫完的作品提交完成狀態；中斷而未完的作品回滾刪除，確保續建乾淨無殘留
+        // 僅對已完整寫完的作品提交完成狀態與畫風池化雙向量；中斷而未完的作品回滾刪除，確保續建乾淨無殘留
         var completedSet = completedMangaIds.ToHashSet();
         int finalizedFull = 0;
         int finalizedHeadBackfill = 0;
+        int finalizedStyleBackfill = 0;
+
+        bool TryCommitStyleVectors(long mangaId)
+        {
+            if (styleEmbedder == null || styleStore == null) return false;
+            if (!styleVectorsByManga.TryGetValue(mangaId, out var acc) || acc.Color.Count == 0) return false;
+
+            var colorMean = ComputeL2NormalizedMean(acc.Color, styleEmbedder.Dimensions);
+            var grayMean = ComputeL2NormalizedMean(acc.Gray.Count > 0 ? acc.Gray : acc.Color, styleEmbedder.Dimensions);
+            int styleShardId = styleStore.CurrentWriteShardId;
+            var styleVecIds = db.InsertStyleVectorsBatch(mangaId, styleShardId, [VisualStyleVariant.Color, VisualStyleVariant.Grayscale]);
+            if (styleVecIds.Count == 2)
+            {
+                styleStore.Add(styleShardId, (ulong)styleVecIds[0], colorMean);
+                styleStore.Add(styleShardId, (ulong)styleVecIds[1], grayMean);
+                chunkVectors += 2;
+                return true;
+            }
+            return false;
+        }
+
         foreach (var pw in preparedWork)
         {
-            if (pw.Mode == ComicWorkMode.HeadBackfillOnly)
+            bool isDone = completedSet.Contains(pw.MangaId);
+            switch (pw.Mode)
             {
-                if (completedSet.Contains(pw.MangaId))
-                {
-                    db.MarkMangaHeadIndexed(pw.MangaId);
-                    finalizedHeadBackfill++;
-                }
-                else
-                {
-                    // 只回滾未完成的人頭向量，完整保留既有整頁與分鏡索引
-                    var partialHeads = db.MarkMangaHeadVectorsDeleted(pw.MangaId);
-                    foreach (var (vecId, shardId) in partialHeads)
+                case ComicWorkMode.HeadBackfillOnly:
+                    if (isDone)
                     {
-                        vectorStore.Remove(shardId, (ulong)vecId);
+                        db.MarkMangaHeadIndexed(pw.MangaId);
+                        finalizedHeadBackfill++;
                     }
-                }
-            }
-            else
-            {
-                if (completedSet.Contains(pw.MangaId))
-                {
-                    int pc = pagesPerManga.GetValueOrDefault(pw.MangaId, 0);
-                    db.UpsertManga(pw.Item.Path, pw.Item.Title, pw.Fingerprint, pc, hasHeadIndex: headDetector != null);
-                    finalizedFull++;
-                }
-                else
-                {
-                    var partialVecs = db.MarkMangaVectorsDeleted(pw.MangaId, removeMangaRow: true);
-                    foreach (var (vecId, shardId) in partialVecs)
+                    else
                     {
-                        vectorStore.Remove(shardId, (ulong)vecId);
+                        var partialHeads = db.MarkMangaHeadVectorsDeleted(pw.MangaId);
+                        foreach (var (vecId, shardId) in partialHeads)
+                        {
+                            vectorStore.Remove(shardId, (ulong)vecId);
+                        }
                     }
-                }
+                    break;
+
+                case ComicWorkMode.StyleBackfillOnly:
+                    if (isDone && TryCommitStyleVectors(pw.MangaId))
+                    {
+                        db.MarkMangaStyleIndexed(pw.MangaId);
+                        finalizedStyleBackfill++;
+                    }
+                    break;
+
+                case ComicWorkMode.HeadAndStyleBackfill:
+                    if (isDone)
+                    {
+                        db.MarkMangaHeadIndexed(pw.MangaId);
+                        finalizedHeadBackfill++;
+                        if (TryCommitStyleVectors(pw.MangaId))
+                        {
+                            db.MarkMangaStyleIndexed(pw.MangaId);
+                            finalizedStyleBackfill++;
+                        }
+                    }
+                    else
+                    {
+                        var partialHeads = db.MarkMangaHeadVectorsDeleted(pw.MangaId);
+                        foreach (var (vecId, shardId) in partialHeads)
+                        {
+                            vectorStore.Remove(shardId, (ulong)vecId);
+                        }
+                    }
+                    break;
+
+                default:
+                    if (isDone)
+                    {
+                        int pc = pagesPerManga.GetValueOrDefault(pw.MangaId, 0);
+                        bool hasStyle = TryCommitStyleVectors(pw.MangaId);
+                        db.UpsertManga(pw.Item.Path, pw.Item.Title, pw.Fingerprint, pc, hasHeadIndex: headDetector != null, hasStyleIndex: hasStyle);
+                        finalizedFull++;
+                    }
+                    else
+                    {
+                        var partialStyles = db.MarkMangaStyleVectorsDeleted(pw.MangaId, removeRows: true);
+                        if (styleStore != null)
+                        {
+                            foreach (var (vecId, shardId) in partialStyles)
+                            {
+                                styleStore.Remove(shardId, (ulong)vecId);
+                            }
+                        }
+                        var partialVecs = db.MarkMangaVectorsDeleted(pw.MangaId, removeMangaRow: true);
+                        foreach (var (vecId, shardId) in partialVecs)
+                        {
+                            vectorStore.Remove(shardId, (ulong)vecId);
+                        }
+                    }
+                    break;
             }
         }
 
-        return (finalizedFull, finalizedHeadBackfill, chunkPages, chunkVectors, cancelled);
+        return (finalizedFull, finalizedHeadBackfill, finalizedStyleBackfill, chunkPages, chunkVectors, cancelled);
+    }
+
+    private static List<SKRect> SelectStyleCropRects(
+        SKImage img,
+        int pageNo,
+        IReadOnlyList<VisualPanelBox>? rawHeads,
+        IReadOnlyList<VisualPanelBox>? panels,
+        int budget)
+    {
+        var rects = new List<SKRect>();
+        if (budget <= 0) return rects;
+
+        // 第 1 頁固定保留整頁／封面全局構圖與色彩
+        if (pageNo == 1)
+        {
+            rects.Add(new SKRect(0, 0, img.Width, img.Height));
+            if (rects.Count >= budget) return rects;
+        }
+
+        // 優先挑選高信心人物頭像（含髮型與肩頸外擴），無重疊濾除以便精準擷取角色畫風
+        if (rawHeads is { Count: > 0 })
+        {
+            var topHeads = VisualHeadCropHelper.ExpandAndFilterHeads(
+                rawHeads.OrderByDescending(h => h.Confidence).ToList(),
+                existingPanels: null,
+                img.Width,
+                img.Height,
+                minCropPixels: 48);
+
+            int headLimit = pageNo == 1 ? 1 : Math.Min(2, budget - rects.Count);
+            foreach (var h in topHeads.Take(headLimit))
+            {
+                rects.Add(h.Rect);
+            }
+        }
+
+        // 若本頁未抓到任何候選（非封面且無人頭結果），退回高信心較大分鏡或整頁
+        if (rects.Count == 0)
+        {
+            if (panels is { Count: > 0 })
+            {
+                var bestPanel = panels.OrderByDescending(p => p.Confidence * Math.Sqrt(Math.Max(0.01f, p.Area))).First();
+                float x1 = Math.Clamp(bestPanel.X * img.Width, 0, img.Width - 1);
+                float y1 = Math.Clamp(bestPanel.Y * img.Height, 0, img.Height - 1);
+                float x2 = Math.Clamp((bestPanel.X + bestPanel.W) * img.Width, x1 + 1, img.Width);
+                float y2 = Math.Clamp((bestPanel.Y + bestPanel.H) * img.Height, y1 + 1, img.Height);
+                if (x2 - x1 >= 64 && y2 - y1 >= 64)
+                {
+                    rects.Add(new SKRect(x1, y1, x2, y2));
+                }
+            }
+
+            if (rects.Count == 0)
+            {
+                rects.Add(new SKRect(0, 0, img.Width, img.Height));
+            }
+        }
+
+        return rects;
+    }
+
+    private static float[] ComputeL2NormalizedMean(IReadOnlyList<float[]> vectors, int dimensions)
+    {
+        var mean = new float[dimensions];
+        if (vectors.Count == 0) return mean;
+
+        foreach (var v in vectors)
+        {
+            for (int d = 0; d < dimensions; d++)
+            {
+                mean[d] += v[d];
+            }
+        }
+
+        float norm = System.Numerics.Tensors.TensorPrimitives.Norm(mean);
+        if (norm > 1e-6f)
+        {
+            System.Numerics.Tensors.TensorPrimitives.Divide(mean, norm, mean);
+        }
+        return mean;
     }
 
     /// <summary>
-    /// 回收已刪除向量佔用的分片空間（預設僅重整刪除比例 &gt;= minDeletedRatio 的分片）。
+    /// 回收已刪除向量佔用的分片空間（同時檢查 panels 與 style 分片；預設僅重整刪除比例 &gt;= minDeletedRatio 的分片）。
     /// </summary>
-    public static int CompactShards(VisualSearchPaths paths, int dimensions = SscdFeatureEmbedder.DefaultDimensions, double minDeletedRatio = 0.15)
+    public static int CompactShards(
+        VisualSearchPaths paths,
+        int dimensions = SscdFeatureEmbedder.DefaultDimensions,
+        double minDeletedRatio = 0.15,
+        int styleDimensions = KaloscopeStyleEmbedder.DefaultDimensions)
     {
         if (!File.Exists(paths.DatabasePath)) return 0;
 
         VisualNativeLoader.EnsureLoaded();
         using var db = new VisualIndexDatabase(paths.DatabasePath, readOnly: false);
-        using var store = new ShardedVectorStore(paths, dimensions, readOnlyMmap: false);
-
         var overview = db.GetOverview();
         int compactedShards = 0;
-        foreach (var shard in overview.Shards)
+
+        using (var store = new ShardedVectorStore(paths, dimensions, readOnlyMmap: false))
         {
-            if (shard.DeletedCount > 0 && shard.DeletedRatio >= minDeletedRatio)
+            foreach (var shard in overview.Shards)
             {
-                var activeIds = db.GetActiveVectorIdsInShard(shard.ShardId);
-                store.CompactShard(shard.ShardId, activeIds);
-                db.PurgeDeletedVectorsInShard(shard.ShardId);
-                compactedShards++;
+                if (shard.DeletedCount > 0 && shard.DeletedRatio >= minDeletedRatio)
+                {
+                    var activeIds = db.GetActiveVectorIdsInShard(shard.ShardId);
+                    store.CompactShard(shard.ShardId, activeIds);
+                    db.PurgeDeletedVectorsInShard(shard.ShardId);
+                    compactedShards++;
+                }
             }
         }
+
+        if (overview.StyleShards is { Count: > 0 } styleShards && paths.HasAnyStyleShard())
+        {
+            using var styleStore = new ShardedVectorStore(paths, styleDimensions, readOnlyMmap: false, shardPrefix: "style");
+            foreach (var shard in styleShards)
+            {
+                if (shard.DeletedCount > 0 && shard.DeletedRatio >= minDeletedRatio)
+                {
+                    var activeIds = db.GetActiveStyleVectorIdsInShard(shard.ShardId);
+                    styleStore.CompactShard(shard.ShardId, activeIds);
+                    db.PurgeDeletedStyleVectorsInShard(shard.ShardId);
+                    compactedShards++;
+                }
+            }
+        }
+
         return compactedShards;
     }
 }

@@ -9,11 +9,13 @@ namespace ComicOrganizer.VisualSearch;
 public sealed class ShardedVectorStore : IDisposable
 {
     public const int DefaultMaxVectorsPerShard = 500_000;
+    private static readonly object NativeUsearchGate = new();
 
     private readonly VisualSearchPaths _paths;
     private readonly int _dimensions;
     private readonly int _maxVectorsPerShard;
     private readonly bool _readOnlyMmap;
+    private readonly string _shardPrefix;
     private readonly Dictionary<int, USearchIndex> _shards = new();
     private readonly HashSet<int> _dirtyShards = new();
     private int _activeWriteShardId;
@@ -22,13 +24,15 @@ public sealed class ShardedVectorStore : IDisposable
         VisualSearchPaths paths,
         int dimensions = 512,
         bool readOnlyMmap = false,
-        int maxVectorsPerShard = DefaultMaxVectorsPerShard)
+        int maxVectorsPerShard = DefaultMaxVectorsPerShard,
+        string shardPrefix = "panels")
     {
         VisualNativeLoader.EnsureLoaded();
         _paths = paths;
         _dimensions = dimensions;
         _readOnlyMmap = readOnlyMmap;
         _maxVectorsPerShard = Math.Max(1, maxVectorsPerShard);
+        _shardPrefix = string.IsNullOrWhiteSpace(shardPrefix) ? "panels" : shardPrefix;
 
         if (!_readOnlyMmap)
         {
@@ -39,6 +43,11 @@ public sealed class ShardedVectorStore : IDisposable
     }
 
     public int ShardCount => _shards.Count;
+
+    public bool HasAnyVectors => _shards.Values.Any(idx => idx.Size() > 0);
+
+    private string GetShardFilePath(int shardId)
+        => Path.Combine(_paths.ShardsDirectory, $"{_shardPrefix}_{shardId:D3}.usearch");
 
     public int CurrentWriteShardId
     {
@@ -55,16 +64,20 @@ public sealed class ShardedVectorStore : IDisposable
     {
         if (!Directory.Exists(_paths.ShardsDirectory)) return;
 
-        var files = Directory.GetFiles(_paths.ShardsDirectory, "panels_*.usearch")
+        var prefixWithSep = _shardPrefix + "_";
+        var files = Directory.GetFiles(_paths.ShardsDirectory, $"{prefixWithSep}*.usearch")
             .OrderBy(f => f, StringComparer.OrdinalIgnoreCase);
 
         int maxId = -1;
         foreach (var file in files)
         {
             var stem = Path.GetFileNameWithoutExtension(file);
-            if (stem.Length > 7 && int.TryParse(stem[7..], out int shardId))
+            if (stem.Length > prefixWithSep.Length && int.TryParse(stem[prefixWithSep.Length..], out int shardId))
             {
-                _shards[shardId] = new USearchIndex(file, view: _readOnlyMmap);
+                lock (NativeUsearchGate)
+                {
+                    _shards[shardId] = new USearchIndex(file, view: _readOnlyMmap);
+                }
                 if (shardId > maxId) maxId = shardId;
             }
         }
@@ -76,7 +89,10 @@ public sealed class ShardedVectorStore : IDisposable
     {
         if (!_shards.TryGetValue(_activeWriteShardId, out var current))
         {
-            current = new USearchIndex(MetricKind.Cos, ScalarKind.Int8, (ulong)_dimensions);
+            lock (NativeUsearchGate)
+            {
+                current = new USearchIndex(MetricKind.Cos, ScalarKind.Int8, (ulong)_dimensions);
+            }
             _shards[_activeWriteShardId] = current;
             _dirtyShards.Add(_activeWriteShardId);
             return;
@@ -87,10 +103,16 @@ public sealed class ShardedVectorStore : IDisposable
             // 先把已滿的舊分片存檔，再開啟下一個新分片
             if (_dirtyShards.Remove(_activeWriteShardId))
             {
-                current.Save(_paths.GetShardPath(_activeWriteShardId));
+                lock (NativeUsearchGate)
+                {
+                    current.Save(GetShardFilePath(_activeWriteShardId));
+                }
             }
             _activeWriteShardId++;
-            _shards[_activeWriteShardId] = new USearchIndex(MetricKind.Cos, ScalarKind.Int8, (ulong)_dimensions);
+            lock (NativeUsearchGate)
+            {
+                _shards[_activeWriteShardId] = new USearchIndex(MetricKind.Cos, ScalarKind.Int8, (ulong)_dimensions);
+            }
             _dirtyShards.Add(_activeWriteShardId);
         }
     }
@@ -102,7 +124,10 @@ public sealed class ShardedVectorStore : IDisposable
 
         if (!_shards.TryGetValue(shardId, out var idx))
         {
-            idx = new USearchIndex(MetricKind.Cos, ScalarKind.Int8, (ulong)_dimensions);
+            lock (NativeUsearchGate)
+            {
+                idx = new USearchIndex(MetricKind.Cos, ScalarKind.Int8, (ulong)_dimensions);
+            }
             _shards[shardId] = idx;
         }
         idx.Add(vecId, vector);
@@ -158,7 +183,11 @@ public sealed class ShardedVectorStore : IDisposable
         if (!_shards.TryGetValue(shardId, out var oldIdx))
             return 0;
 
-        var newIdx = new USearchIndex(MetricKind.Cos, ScalarKind.Int8, (ulong)_dimensions);
+        USearchIndex newIdx;
+        lock (NativeUsearchGate)
+        {
+            newIdx = new USearchIndex(MetricKind.Cos, ScalarKind.Int8, (ulong)_dimensions);
+        }
         int copied = 0;
         foreach (var id in activeVecIds)
         {
@@ -174,7 +203,7 @@ public sealed class ShardedVectorStore : IDisposable
 
         // 先釋放舊句柄再覆寫 Windows 檔案
         oldIdx.Dispose();
-        var targetPath = _paths.GetShardPath(shardId);
+        var targetPath = GetShardFilePath(shardId);
         var tempPath = targetPath + ".compact";
         newIdx.Save(tempPath);
         File.Move(tempPath, targetPath, overwrite: true);
@@ -192,7 +221,7 @@ public sealed class ShardedVectorStore : IDisposable
         {
             if (_shards.TryGetValue(shardId, out var idx))
             {
-                var path = _paths.GetShardPath(shardId);
+                var path = GetShardFilePath(shardId);
                 var tmp = path + ".tmp";
                 idx.Save(tmp);
                 File.Move(tmp, path, overwrite: true);
@@ -203,9 +232,12 @@ public sealed class ShardedVectorStore : IDisposable
 
     public void Dispose()
     {
-        foreach (var idx in _shards.Values)
+        lock (NativeUsearchGate)
         {
-            idx.Dispose();
+            foreach (var idx in _shards.Values)
+            {
+                idx.Dispose();
+            }
         }
         _shards.Clear();
         _dirtyShards.Clear();

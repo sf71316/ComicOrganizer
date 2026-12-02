@@ -145,4 +145,10 @@ public class AppConfig
 
     /// <summary>角色頭像偵測模型（head_detector.onnx）選用自訂下載網址（空值代表使用預設或本機匯入）。</summary>
     public string VisualSearchHeadModelUrl { get; set; } = "";
+
+    /// <summary>是否啟用「人物畫風／畫師相似度索引（Kaloscope 3.0，style_encoder.onnx）」（預設 false，由使用者於設定頁手動勾選）。</summary>
+    public bool VisualSearchEnableStyleIndex { get; set; } = false;
+
+    /// <summary>人物畫風模型（style_encoder.onnx）選用自訂下載網址（空值代表使用預設或本機匯入）。</summary>
+    public string VisualSearchStyleModelUrl { get; set; } = "";
 }

@@ -9,7 +9,8 @@ public sealed record IndexedMangaRecord(
     string Fingerprint,
     int PageCount,
     long UpdatedAt,
-    bool HasHeadIndex = false);
+    bool HasHeadIndex = false,
+    bool HasStyleIndex = false);
 
 public sealed record VisualVectorMeta(
     long VecId,
@@ -27,6 +28,15 @@ public sealed record VisualVectorMeta(
     bool IsDeleted,
     VisualRegionKind RegionKind = VisualRegionKind.FullPage);
 
+public sealed record VisualStyleVectorMeta(
+    long VecId,
+    int ShardId,
+    long MangaId,
+    string MangaTitle,
+    string MangaPath,
+    VisualStyleVariant Variant,
+    bool IsDeleted);
+
 public sealed record VisualShardStat(int ShardId, int ActiveCount, int DeletedCount)
 {
     public int TotalCount => ActiveCount + DeletedCount;
@@ -41,17 +51,22 @@ public sealed record VisualIndexOverview(
     long LastUpdatedUnixSec,
     IReadOnlyList<VisualShardStat> Shards,
     int HeadIndexedMangaCount = 0,
-    int HeadVectorCount = 0);
+    int HeadVectorCount = 0,
+    int StyleIndexedMangaCount = 0,
+    int StyleVectorCount = 0,
+    IReadOnlyList<VisualShardStat>? StyleShards = null);
 
 /// <summary>
 /// 視覺搜尋專用 SQLite（visual_index.db），與主程式 cache.db 完全隔離。
-/// 支援多 shard 記錄、指紋搬移偵測、已刪除作品清理與方案 B 人頭向量增量補建。
+/// 支援多 shard 記錄、指紋搬移偵測、已刪除作品清理、方案 B 人頭增量補建與 Kaloscope 畫風雙向量索引。
 /// </summary>
 public sealed class VisualIndexDatabase : IDisposable
 {
     private readonly SqliteConnection _conn;
     private readonly bool _hasHeadIndexColumn;
     private readonly bool _hasRegionKindColumn;
+    private readonly bool _hasStyleIndexColumn;
+    private readonly bool _hasStyleVectorsTable;
 
     public VisualIndexDatabase(string dbPath, bool readOnly = false)
     {
@@ -76,7 +91,8 @@ public sealed class VisualIndexDatabase : IDisposable
                     fingerprint TEXT NOT NULL,
                     page_count INTEGER NOT NULL DEFAULT 0,
                     updated_at INTEGER NOT NULL,
-                    has_head_index INTEGER NOT NULL DEFAULT 0
+                    has_head_index INTEGER NOT NULL DEFAULT 0,
+                    has_style_index INTEGER NOT NULL DEFAULT 0
                 );
                 CREATE INDEX IF NOT EXISTS idx_mangas_fp ON mangas(fingerprint);
                 CREATE TABLE IF NOT EXISTS vectors (
@@ -96,18 +112,40 @@ public sealed class VisualIndexDatabase : IDisposable
                 );
                 CREATE INDEX IF NOT EXISTS idx_vectors_manga ON vectors(manga_id);
                 CREATE INDEX IF NOT EXISTS idx_vectors_shard ON vectors(shard_id, is_deleted);
+                CREATE TABLE IF NOT EXISTS style_vectors (
+                    vec_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    shard_id INTEGER NOT NULL DEFAULT 0,
+                    manga_id INTEGER NOT NULL,
+                    variant INTEGER NOT NULL DEFAULT 0,
+                    is_deleted INTEGER NOT NULL DEFAULT 0,
+                    FOREIGN KEY(manga_id) REFERENCES mangas(id)
+                );
+                CREATE INDEX IF NOT EXISTS idx_style_vectors_manga ON style_vectors(manga_id);
+                CREATE INDEX IF NOT EXISTS idx_style_vectors_shard ON style_vectors(shard_id, is_deleted);
                 """;
             cmd.ExecuteNonQuery();
 
             EnsureSchemaUpgraded();
             _hasHeadIndexColumn = true;
             _hasRegionKindColumn = true;
+            _hasStyleIndexColumn = true;
+            _hasStyleVectorsTable = true;
         }
         else
         {
             _hasHeadIndexColumn = HasColumn("mangas", "has_head_index");
             _hasRegionKindColumn = HasColumn("vectors", "region_kind");
+            _hasStyleIndexColumn = HasColumn("mangas", "has_style_index");
+            _hasStyleVectorsTable = HasTable("style_vectors");
         }
+    }
+
+    private bool HasTable(string tableName)
+    {
+        using var cmd = _conn.CreateCommand();
+        cmd.CommandText = "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = $n;";
+        cmd.Parameters.AddWithValue("$n", tableName);
+        return Convert.ToInt64(cmd.ExecuteScalar()) > 0;
     }
 
     private bool HasColumn(string tableName, string columnName)
@@ -134,6 +172,13 @@ public sealed class VisualIndexDatabase : IDisposable
             cmd.ExecuteNonQuery();
         }
 
+        if (!HasColumn("mangas", "has_style_index"))
+        {
+            using var cmd = _conn.CreateCommand();
+            cmd.CommandText = "ALTER TABLE mangas ADD COLUMN has_style_index INTEGER NOT NULL DEFAULT 0;";
+            cmd.ExecuteNonQuery();
+        }
+
         if (!HasColumn("vectors", "region_kind"))
         {
             using var tx = _conn.BeginTransaction();
@@ -148,31 +193,39 @@ public sealed class VisualIndexDatabase : IDisposable
         }
     }
 
+    private string MangaSelectColumns =>
+        $"id, path, title, fingerprint, page_count, updated_at, {(_hasHeadIndexColumn ? "has_head_index" : "0")}, {(_hasStyleIndexColumn ? "has_style_index" : "0")}";
+
+    private static IndexedMangaRecord ReadMangaRecord(SqliteDataReader r)
+        => new(
+            r.GetInt64(0),
+            r.GetString(1),
+            r.GetString(2),
+            r.GetString(3),
+            r.GetInt32(4),
+            r.GetInt64(5),
+            r.GetInt32(6) != 0,
+            r.GetInt32(7) != 0);
+
     public IndexedMangaRecord? GetMangaByPath(string path)
     {
         using var cmd = _conn.CreateCommand();
-        cmd.CommandText = _hasHeadIndexColumn
-            ? "SELECT id, path, title, fingerprint, page_count, updated_at, has_head_index FROM mangas WHERE path = $p;"
-            : "SELECT id, path, title, fingerprint, page_count, updated_at, 0 FROM mangas WHERE path = $p;";
+        cmd.CommandText = $"SELECT {MangaSelectColumns} FROM mangas WHERE path = $p;";
         cmd.Parameters.AddWithValue("$p", path);
         using var r = cmd.ExecuteReader();
-        return r.Read()
-            ? new IndexedMangaRecord(r.GetInt64(0), r.GetString(1), r.GetString(2), r.GetString(3), r.GetInt32(4), r.GetInt64(5), r.GetInt32(6) != 0)
-            : null;
+        return r.Read() ? ReadMangaRecord(r) : null;
     }
 
     public List<IndexedMangaRecord> FindMangasByFingerprint(string fingerprint)
     {
         var list = new List<IndexedMangaRecord>();
         using var cmd = _conn.CreateCommand();
-        cmd.CommandText = _hasHeadIndexColumn
-            ? "SELECT id, path, title, fingerprint, page_count, updated_at, has_head_index FROM mangas WHERE fingerprint = $fp;"
-            : "SELECT id, path, title, fingerprint, page_count, updated_at, 0 FROM mangas WHERE fingerprint = $fp;";
+        cmd.CommandText = $"SELECT {MangaSelectColumns} FROM mangas WHERE fingerprint = $fp;";
         cmd.Parameters.AddWithValue("$fp", fingerprint);
         using var r = cmd.ExecuteReader();
         while (r.Read())
         {
-            list.Add(new IndexedMangaRecord(r.GetInt64(0), r.GetString(1), r.GetString(2), r.GetString(3), r.GetInt32(4), r.GetInt64(5), r.GetInt32(6) != 0));
+            list.Add(ReadMangaRecord(r));
         }
         return list;
     }
@@ -181,13 +234,11 @@ public sealed class VisualIndexDatabase : IDisposable
     {
         var list = new List<IndexedMangaRecord>();
         using var cmd = _conn.CreateCommand();
-        cmd.CommandText = _hasHeadIndexColumn
-            ? "SELECT id, path, title, fingerprint, page_count, updated_at, has_head_index FROM mangas;"
-            : "SELECT id, path, title, fingerprint, page_count, updated_at, 0 FROM mangas;";
+        cmd.CommandText = $"SELECT {MangaSelectColumns} FROM mangas;";
         using var r = cmd.ExecuteReader();
         while (r.Read())
         {
-            list.Add(new IndexedMangaRecord(r.GetInt64(0), r.GetString(1), r.GetString(2), r.GetString(3), r.GetInt32(4), r.GetInt64(5), r.GetInt32(6) != 0));
+            list.Add(ReadMangaRecord(r));
         }
         return list;
     }
@@ -206,18 +257,19 @@ public sealed class VisualIndexDatabase : IDisposable
         cmd.ExecuteNonQuery();
     }
 
-    public long UpsertManga(string path, string title, string fingerprint, int pageCount, bool hasHeadIndex = false)
+    public long UpsertManga(string path, string title, string fingerprint, int pageCount, bool hasHeadIndex = false, bool hasStyleIndex = false)
     {
         using var cmd = _conn.CreateCommand();
         cmd.CommandText = """
-            INSERT INTO mangas(path, title, fingerprint, page_count, updated_at, has_head_index)
-            VALUES ($p, $t, $fp, $pc, $ts, $hh)
+            INSERT INTO mangas(path, title, fingerprint, page_count, updated_at, has_head_index, has_style_index)
+            VALUES ($p, $t, $fp, $pc, $ts, $hh, $hs)
             ON CONFLICT(path) DO UPDATE SET
                 title = excluded.title,
                 fingerprint = excluded.fingerprint,
                 page_count = excluded.page_count,
                 updated_at = excluded.updated_at,
-                has_head_index = excluded.has_head_index
+                has_head_index = excluded.has_head_index,
+                has_style_index = excluded.has_style_index
             RETURNING id;
             """;
         cmd.Parameters.AddWithValue("$p", path);
@@ -226,6 +278,7 @@ public sealed class VisualIndexDatabase : IDisposable
         cmd.Parameters.AddWithValue("$pc", pageCount);
         cmd.Parameters.AddWithValue("$ts", DateTimeOffset.UtcNow.ToUnixTimeSeconds());
         cmd.Parameters.AddWithValue("$hh", hasHeadIndex ? 1 : 0);
+        cmd.Parameters.AddWithValue("$hs", hasStyleIndex ? 1 : 0);
         return Convert.ToInt64(cmd.ExecuteScalar());
     }
 
@@ -237,6 +290,51 @@ public sealed class VisualIndexDatabase : IDisposable
         cmd.Parameters.AddWithValue("$ts", DateTimeOffset.UtcNow.ToUnixTimeSeconds());
         cmd.Parameters.AddWithValue("$id", mangaId);
         cmd.ExecuteNonQuery();
+    }
+
+    /// <summary>增量補建人物畫風雙向量完成後，僅標記該本已具備畫風索引。</summary>
+    public void MarkMangaStyleIndexed(long mangaId)
+    {
+        using var cmd = _conn.CreateCommand();
+        cmd.CommandText = "UPDATE mangas SET has_style_index = 1, updated_at = $ts WHERE id = $id;";
+        cmd.Parameters.AddWithValue("$ts", DateTimeOffset.UtcNow.ToUnixTimeSeconds());
+        cmd.Parameters.AddWithValue("$id", mangaId);
+        cmd.ExecuteNonQuery();
+    }
+
+    /// <summary>僅標記刪除該本的「人物畫風」向量（用於補建中斷回滾或換版清除，完整保留既有分鏡索引）。</summary>
+    public List<(long VecId, int ShardId)> MarkMangaStyleVectorsDeleted(long mangaId, bool removeRows = false)
+    {
+        var removed = new List<(long, int)>();
+        if (!_hasStyleVectorsTable) return removed;
+
+        using (var sel = _conn.CreateCommand())
+        {
+            sel.CommandText = "SELECT vec_id, shard_id FROM style_vectors WHERE manga_id = $m AND is_deleted = 0;";
+            sel.Parameters.AddWithValue("$m", mangaId);
+            using var r = sel.ExecuteReader();
+            while (r.Read()) removed.Add((r.GetInt64(0), r.GetInt32(1)));
+        }
+
+        using var tx = _conn.BeginTransaction();
+        if (removed.Count > 0)
+        {
+            using var upd = _conn.CreateCommand();
+            upd.Transaction = tx;
+            upd.CommandText = "UPDATE style_vectors SET is_deleted = 1 WHERE manga_id = $m AND is_deleted = 0;";
+            upd.Parameters.AddWithValue("$m", mangaId);
+            upd.ExecuteNonQuery();
+        }
+        if (removeRows)
+        {
+            using var del = _conn.CreateCommand();
+            del.Transaction = tx;
+            del.CommandText = "DELETE FROM style_vectors WHERE manga_id = $m;";
+            del.Parameters.AddWithValue("$m", mangaId);
+            del.ExecuteNonQuery();
+        }
+        tx.Commit();
+        return removed;
     }
 
     /// <summary>僅標記刪除該本的「角色頭像」向量（用於人頭補建中途取消時回滾，保留既有整頁與分鏡索引）。</summary>
@@ -304,6 +402,14 @@ public sealed class VisualIndexDatabase : IDisposable
         }
         if (removeMangaRow)
         {
+            if (_hasStyleVectorsTable)
+            {
+                using var delStyle = _conn.CreateCommand();
+                delStyle.Transaction = tx;
+                delStyle.CommandText = "DELETE FROM style_vectors WHERE manga_id = $m;";
+                delStyle.Parameters.AddWithValue("$m", mangaId);
+                delStyle.ExecuteNonQuery();
+            }
             using var del = _conn.CreateCommand();
             del.Transaction = tx;
             del.CommandText = "DELETE FROM vectors WHERE manga_id = $m; DELETE FROM mangas WHERE id = $m;";
@@ -312,6 +418,87 @@ public sealed class VisualIndexDatabase : IDisposable
         }
         tx.Commit();
         return removed;
+    }
+
+    public List<long> InsertStyleVectorsBatch(long mangaId, int shardId, IReadOnlyList<VisualStyleVariant> variants)
+    {
+        var ids = new List<long>(variants.Count);
+        using var tx = _conn.BeginTransaction();
+        using var cmd = _conn.CreateCommand();
+        cmd.Transaction = tx;
+        cmd.CommandText = """
+            INSERT INTO style_vectors(shard_id, manga_id, variant, is_deleted)
+            VALUES ($s, $m, $v, 0)
+            RETURNING vec_id;
+            """;
+        var pS = cmd.Parameters.Add("$s", SqliteType.Integer);
+        var pM = cmd.Parameters.Add("$m", SqliteType.Integer);
+        var pV = cmd.Parameters.Add("$v", SqliteType.Integer);
+        pS.Value = shardId;
+        pM.Value = mangaId;
+        foreach (var variant in variants)
+        {
+            pV.Value = (int)variant;
+            ids.Add(Convert.ToInt64(cmd.ExecuteScalar()));
+        }
+        tx.Commit();
+        return ids;
+    }
+
+    public Dictionary<long, VisualStyleVectorMeta> GetStyleVectorsByIds(IEnumerable<long> vecIds)
+    {
+        var result = new Dictionary<long, VisualStyleVectorMeta>();
+        if (!_hasStyleVectorsTable) return result;
+
+        var list = vecIds.Distinct().ToList();
+        if (list.Count == 0) return result;
+
+        using var cmd = _conn.CreateCommand();
+        cmd.CommandText = $"""
+            SELECT sv.vec_id, sv.shard_id, sv.manga_id, m.title, m.path, sv.variant, sv.is_deleted
+            FROM style_vectors sv
+            JOIN mangas m ON m.id = sv.manga_id
+            WHERE sv.vec_id IN ({string.Join(',', list)});
+            """;
+        using var r = cmd.ExecuteReader();
+        while (r.Read())
+        {
+            int varVal = r.GetInt32(5);
+            var variant = Enum.IsDefined(typeof(VisualStyleVariant), varVal)
+                ? (VisualStyleVariant)varVal
+                : VisualStyleVariant.Color;
+            var rec = new VisualStyleVectorMeta(
+                r.GetInt64(0),
+                r.GetInt32(1),
+                r.GetInt64(2),
+                r.GetString(3),
+                r.GetString(4),
+                variant,
+                r.GetInt32(6) != 0);
+            result[rec.VecId] = rec;
+        }
+        return result;
+    }
+
+    public List<long> GetActiveStyleVectorIdsInShard(int shardId)
+    {
+        var ids = new List<long>();
+        if (!_hasStyleVectorsTable) return ids;
+        using var cmd = _conn.CreateCommand();
+        cmd.CommandText = "SELECT vec_id FROM style_vectors WHERE shard_id = $s AND is_deleted = 0;";
+        cmd.Parameters.AddWithValue("$s", shardId);
+        using var r = cmd.ExecuteReader();
+        while (r.Read()) ids.Add(r.GetInt64(0));
+        return ids;
+    }
+
+    public void PurgeDeletedStyleVectorsInShard(int shardId)
+    {
+        if (!_hasStyleVectorsTable) return;
+        using var cmd = _conn.CreateCommand();
+        cmd.CommandText = "DELETE FROM style_vectors WHERE shard_id = $s AND is_deleted = 1;";
+        cmd.Parameters.AddWithValue("$s", shardId);
+        cmd.ExecuteNonQuery();
     }
 
     public List<long> InsertVectorsBatch(
@@ -435,7 +622,9 @@ public sealed class VisualIndexDatabase : IDisposable
 
     public VisualIndexOverview GetOverview()
     {
-        int mangaCount = 0, totalPages = 0, activeVecs = 0, deletedVecs = 0, headIndexedMangas = 0, headVecs = 0;
+        int mangaCount = 0, totalPages = 0, activeVecs = 0, deletedVecs = 0;
+        int headIndexedMangas = 0, headVecs = 0;
+        int styleIndexedMangas = 0, styleVecs = 0;
         long lastUpdated = 0;
         using (var cmd = _conn.CreateCommand())
         {
@@ -445,6 +634,12 @@ public sealed class VisualIndexDatabase : IDisposable
             string headVecExpr = _hasRegionKindColumn
                 ? "(SELECT COUNT(*) FROM vectors WHERE is_deleted = 0 AND region_kind = 2)"
                 : "0";
+            string styleMangaExpr = _hasStyleIndexColumn
+                ? "(SELECT COUNT(*) FROM mangas WHERE has_style_index != 0)"
+                : "0";
+            string styleVecExpr = _hasStyleVectorsTable
+                ? "(SELECT COUNT(*) FROM style_vectors WHERE is_deleted = 0)"
+                : "0";
             cmd.CommandText = $"""
                 SELECT
                     (SELECT COUNT(*) FROM mangas),
@@ -453,7 +648,9 @@ public sealed class VisualIndexDatabase : IDisposable
                     (SELECT COUNT(*) FROM vectors WHERE is_deleted = 1),
                     (SELECT COALESCE(MAX(updated_at), 0) FROM mangas),
                     {headMangaExpr},
-                    {headVecExpr};
+                    {headVecExpr},
+                    {styleMangaExpr},
+                    {styleVecExpr};
                 """;
             using var r = cmd.ExecuteReader();
             if (r.Read())
@@ -465,6 +662,8 @@ public sealed class VisualIndexDatabase : IDisposable
                 lastUpdated = r.GetInt64(4);
                 headIndexedMangas = r.GetInt32(5);
                 headVecs = r.GetInt32(6);
+                styleIndexedMangas = r.GetInt32(7);
+                styleVecs = r.GetInt32(8);
             }
         }
 
@@ -486,7 +685,37 @@ public sealed class VisualIndexDatabase : IDisposable
             }
         }
 
-        return new VisualIndexOverview(mangaCount, totalPages, activeVecs, deletedVecs, lastUpdated, shards, headIndexedMangas, headVecs);
+        var styleShards = new List<VisualShardStat>();
+        if (_hasStyleVectorsTable)
+        {
+            using var cmd = _conn.CreateCommand();
+            cmd.CommandText = """
+                SELECT shard_id,
+                       SUM(CASE WHEN is_deleted = 0 THEN 1 ELSE 0 END),
+                       SUM(CASE WHEN is_deleted = 1 THEN 1 ELSE 0 END)
+                FROM style_vectors
+                GROUP BY shard_id
+                ORDER BY shard_id;
+                """;
+            using var r = cmd.ExecuteReader();
+            while (r.Read())
+            {
+                styleShards.Add(new VisualShardStat(r.GetInt32(0), r.GetInt32(1), r.GetInt32(2)));
+            }
+        }
+
+        return new VisualIndexOverview(
+            mangaCount,
+            totalPages,
+            activeVecs,
+            deletedVecs,
+            lastUpdated,
+            shards,
+            headIndexedMangas,
+            headVecs,
+            styleIndexedMangas,
+            styleVecs,
+            styleShards);
     }
 
     public void Dispose() => _conn.Dispose();

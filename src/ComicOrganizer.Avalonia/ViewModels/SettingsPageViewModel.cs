@@ -433,6 +433,14 @@ public sealed partial class SettingsPageViewModel : ViewModelBase
     private int _visualIndexPendingHeadBackfillCount;
 
     [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(VisualIndexGoButtonText))]
+    private bool _visualSearchEnableStyleIndex;
+
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(VisualIndexGoButtonText))]
+    private int _visualIndexPendingStyleBackfillCount;
+
+    [ObservableProperty]
     private string _visualSearchPanelModelUrl = string.Empty;
 
     [ObservableProperty]
@@ -440,6 +448,9 @@ public sealed partial class SettingsPageViewModel : ViewModelBase
 
     [ObservableProperty]
     private string _visualSearchHeadModelUrl = string.Empty;
+
+    [ObservableProperty]
+    private string _visualSearchStyleModelUrl = string.Empty;
 
     [ObservableProperty]
     private string _panelModelStatusText = "尚未安裝";
@@ -451,6 +462,9 @@ public sealed partial class SettingsPageViewModel : ViewModelBase
     private string _headModelStatusText = "尚未安裝（選配）";
 
     [ObservableProperty]
+    private string _styleModelStatusText = "尚未安裝（選配）";
+
+    [ObservableProperty]
     private bool _isPanelModelReady;
 
     [ObservableProperty]
@@ -458,6 +472,9 @@ public sealed partial class SettingsPageViewModel : ViewModelBase
 
     [ObservableProperty]
     private bool _isHeadModelReady;
+
+    [ObservableProperty]
+    private bool _isStyleModelReady;
 
     [ObservableProperty]
     private bool _isDownloadingVisualModel;
@@ -492,8 +509,8 @@ public sealed partial class SettingsPageViewModel : ViewModelBase
 
     public string VisualIndexGoButtonText => !VisualIndexReady
         ? "🚀 儲存設定並前往建立索引庫"
-        : (VisualSearchEnableHeadIndex && VisualIndexPendingHeadBackfillCount > 0
-            ? "🚀 儲存設定並前往補建頭像索引"
+        : ((VisualSearchEnableHeadIndex && VisualIndexPendingHeadBackfillCount > 0) || (VisualSearchEnableStyleIndex && VisualIndexPendingStyleBackfillCount > 0)
+            ? "🚀 儲存設定並前往增量補建索引"
             : "🔎 儲存並前往「圖搜漫」頁面");
 
     public IBrush VisualIndexGuideBgBrush => VisualIndexReady ? ReadyBgBrush : WarnBgBrush;
@@ -508,9 +525,16 @@ public sealed partial class SettingsPageViewModel : ViewModelBase
 
     public IBrush HeadModelStatusBrush => IsHeadModelReady ? StatusSuccessBrush : StatusNeutralBrush;
 
+    public IBrush StyleModelStatusBrush => IsStyleModelReady ? StatusSuccessBrush : StatusNeutralBrush;
+
     partial void OnIsHeadModelReadyChanged(bool value)
     {
         OnPropertyChanged(nameof(HeadModelStatusBrush));
+    }
+
+    partial void OnIsStyleModelReadyChanged(bool value)
+    {
+        OnPropertyChanged(nameof(StyleModelStatusBrush));
     }
 
     partial void OnEnableVisualSearchChanged(bool value)
@@ -522,6 +546,14 @@ public sealed partial class SettingsPageViewModel : ViewModelBase
     }
 
     partial void OnVisualSearchEnableHeadIndexChanged(bool value)
+    {
+        if (!_isSynchronizing && EnableVisualSearch)
+        {
+            _ = RefreshVisualSearchIndexStatusAsync();
+        }
+    }
+
+    partial void OnVisualSearchEnableStyleIndexChanged(bool value)
     {
         if (!_isSynchronizing && EnableVisualSearch)
         {
@@ -776,9 +808,11 @@ public sealed partial class SettingsPageViewModel : ViewModelBase
             updatedConfig.VisualSearchEnableMultiCropRerank = VisualSearchEnableMultiCropRerank;
             updatedConfig.VisualSearchAutoIndexAfterArchive = VisualSearchAutoIndexAfterArchive;
             updatedConfig.VisualSearchEnableHeadIndex = VisualSearchEnableHeadIndex;
+            updatedConfig.VisualSearchEnableStyleIndex = VisualSearchEnableStyleIndex;
             updatedConfig.VisualSearchPanelModelUrl = VisualSearchPanelModelUrl.Trim();
             updatedConfig.VisualSearchEmbedModelUrl = VisualSearchEmbedModelUrl.Trim();
             updatedConfig.VisualSearchHeadModelUrl = VisualSearchHeadModelUrl.Trim();
+            updatedConfig.VisualSearchStyleModelUrl = VisualSearchStyleModelUrl.Trim();
 
             _dataContext.SaveConfig(updatedConfig);
             _dataContext.SavePreferences(updatedPrefs);
@@ -884,9 +918,11 @@ public sealed partial class SettingsPageViewModel : ViewModelBase
             VisualSearchEnableMultiCropRerank = cfg.VisualSearchEnableMultiCropRerank;
             VisualSearchAutoIndexAfterArchive = cfg.VisualSearchAutoIndexAfterArchive;
             VisualSearchEnableHeadIndex = cfg.VisualSearchEnableHeadIndex;
+            VisualSearchEnableStyleIndex = cfg.VisualSearchEnableStyleIndex;
             VisualSearchPanelModelUrl = cfg.VisualSearchPanelModelUrl ?? string.Empty;
             VisualSearchEmbedModelUrl = cfg.VisualSearchEmbedModelUrl ?? string.Empty;
             VisualSearchHeadModelUrl = cfg.VisualSearchHeadModelUrl ?? string.Empty;
+            VisualSearchStyleModelUrl = cfg.VisualSearchStyleModelUrl ?? string.Empty;
             if (includeHeavyChecks)
             {
                 RefreshVisualSearchModelStatus();
@@ -937,19 +973,26 @@ public sealed partial class SettingsPageViewModel : ViewModelBase
         else
         {
             int pendingHeads = Math.Max(0, snapshot.IndexedMangas - snapshot.HeadIndexedMangas);
+            int pendingStyles = Math.Max(0, snapshot.IndexedMangas - snapshot.StyleIndexedMangas);
             VisualIndexPendingHeadBackfillCount = pendingHeads;
+            VisualIndexPendingStyleBackfillCount = pendingStyles;
             string pendingHint = snapshot.EstimatedWorks > snapshot.IndexedMangas + 5
                 ? $" 目前書庫估計約 {snapshot.EstimatedWorks:N0} 本，尚有約 {snapshot.EstimatedWorks - snapshot.IndexedMangas:N0} 本待增量補建（約需 {snapshot.IncrementalDurationText}）。"
                 : string.Empty;
             string headHint = VisualSearchEnableHeadIndex && pendingHeads > 0
                 ? (IsHeadModelReady
-                    ? $" 已勾選頭像索引：尚有 {pendingHeads:N0} 本待增量補建角色頭像（不重算舊分鏡），請點右側按鈕儲存並前往補建。"
+                    ? $" 已勾選頭像索引：尚有 {pendingHeads:N0} 本待增量補建角色頭像（不重算舊分鏡）。"
                     : $" 已勾選頭像索引，但尚未匯入 {VisualSearchPaths.HeadModelFileName}。")
+                : string.Empty;
+            string styleHint = VisualSearchEnableStyleIndex && pendingStyles > 0
+                ? (IsStyleModelReady
+                    ? $" 已勾選畫風索引：尚有 {pendingStyles:N0} 本待增量補建人物畫風雙向量（不重算舊分鏡）。"
+                    : $" 已勾選畫風索引，但尚未匯入 {VisualSearchPaths.StyleModelFileName}。")
                 : string.Empty;
             VisualIndexGuideTitle = "✅ 圖搜漫索引資料庫已就緒";
             VisualIndexGuideDetail =
                 $"已建庫 {snapshot.IndexedMangas:N0} 本 · {snapshot.IndexedPages:N0} 頁 · {snapshot.ActiveVectors:N0} 筆向量 · " +
-                $"佔用 {FormatMbOrGb(snapshot.DiskBytes)}。{pendingHint}{headHint}";
+                $"佔用 {FormatMbOrGb(snapshot.DiskBytes)}。{pendingHint}{headHint}{styleHint}";
         }
     }
 
@@ -969,6 +1012,7 @@ public sealed partial class SettingsPageViewModel : ViewModelBase
         int IndexedPages,
         int ActiveVectors,
         int HeadIndexedMangas,
+        int StyleIndexedMangas,
         long DiskBytes,
         int EstimatedWorks,
         long EstimatedPages,
@@ -979,7 +1023,7 @@ public sealed partial class SettingsPageViewModel : ViewModelBase
 
     private VisualIndexEstimateSnapshot InspectVisualIndexAndEstimate(VisualSearchPaths paths)
     {
-        int indexedMangas = 0, indexedPages = 0, activeVecs = 0, headIndexedMangas = 0;
+        int indexedMangas = 0, indexedPages = 0, activeVecs = 0, headIndexedMangas = 0, styleIndexedMangas = 0;
         long diskBytes = 0;
 
         if (File.Exists(paths.DatabasePath))
@@ -992,6 +1036,7 @@ public sealed partial class SettingsPageViewModel : ViewModelBase
                 indexedPages = ov.TotalPages;
                 activeVecs = ov.ActiveVectorCount;
                 headIndexedMangas = ov.HeadIndexedMangaCount;
+                styleIndexedMangas = ov.StyleIndexedMangaCount;
                 diskBytes = paths.GetTotalDiskUsageBytes();
             }
             catch
@@ -1058,6 +1103,7 @@ public sealed partial class SettingsPageViewModel : ViewModelBase
             indexedPages,
             activeVecs,
             headIndexedMangas,
+            styleIndexedMangas,
             diskBytes,
             totalWorks,
             estTotalPages,
@@ -1091,6 +1137,7 @@ public sealed partial class SettingsPageViewModel : ViewModelBase
         var panel = statuses[0];
         var embed = statuses[1];
         var head = statuses[2];
+        var style = statuses[3];
 
         IsPanelModelReady = panel.Exists;
         PanelModelStatusText = panel.Exists
@@ -1109,6 +1156,12 @@ public sealed partial class SettingsPageViewModel : ViewModelBase
             ? $"✅ 已就緒（{head.SizeBytes / (1024.0 * 1024.0):F1} MB）"
             : $"⬜ 選配未安裝（預期 {head.ExpectedSizeHint}）";
         if (head.Exists) ApplyModelPath(VisualSearchPaths.HeadModelFileName, head.FullPath, overwrite: false);
+
+        IsStyleModelReady = style.Exists;
+        StyleModelStatusText = style.Exists
+            ? $"✅ 已就緒（{style.SizeBytes / (1024.0 * 1024.0):F1} MB）"
+            : $"⬜ 選配未安裝（預期 {style.ExpectedSizeHint}）";
+        if (style.Exists) ApplyModelPath(VisualSearchPaths.StyleModelFileName, style.FullPath, overwrite: false);
     }
 
     private void ApplyModelPath(string targetFileName, string path, bool overwrite)
@@ -1128,6 +1181,11 @@ public sealed partial class SettingsPageViewModel : ViewModelBase
             if (overwrite || string.IsNullOrWhiteSpace(VisualSearchHeadModelUrl))
                 VisualSearchHeadModelUrl = path;
         }
+        else if (string.Equals(targetFileName, VisualSearchPaths.StyleModelFileName, StringComparison.OrdinalIgnoreCase))
+        {
+            if (overwrite || string.IsNullOrWhiteSpace(VisualSearchStyleModelUrl))
+                VisualSearchStyleModelUrl = path;
+        }
     }
 
     [RelayCommand]
@@ -1143,6 +1201,10 @@ public sealed partial class SettingsPageViewModel : ViewModelBase
         => await ImportVisualModelAsync("選擇角色頭像偵測模型 (head_detector.onnx)", VisualSearchPaths.HeadModelFileName);
 
     [RelayCommand]
+    private async Task ImportStyleModelAsync()
+        => await ImportVisualModelAsync("選擇人物畫風模型 (style_encoder.onnx)", VisualSearchPaths.StyleModelFileName);
+
+    [RelayCommand]
     private async Task DownloadPanelModelAsync()
         => await DownloadVisualModelAsync(VisualSearchPanelModelUrl, VisualSearchPaths.PanelModelFileName);
 
@@ -1153,6 +1215,10 @@ public sealed partial class SettingsPageViewModel : ViewModelBase
     [RelayCommand]
     private async Task DownloadHeadModelAsync()
         => await DownloadVisualModelAsync(VisualSearchHeadModelUrl, VisualSearchPaths.HeadModelFileName);
+
+    [RelayCommand]
+    private async Task DownloadStyleModelAsync()
+        => await DownloadVisualModelAsync(VisualSearchStyleModelUrl, VisualSearchPaths.StyleModelFileName);
 
     [RelayCommand]
     private void OpenVisualSearchModelsFolder()

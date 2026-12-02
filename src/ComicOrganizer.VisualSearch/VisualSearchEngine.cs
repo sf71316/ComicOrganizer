@@ -8,6 +8,11 @@ public sealed record VisualSearchHit(
     float Similarity,
     VisualVectorMeta Meta);
 
+public sealed record VisualStyleSearchHit(
+    float Similarity,
+    VisualStyleVectorMeta Meta,
+    VisualStyleVariant MatchedVariant);
+
 public sealed record VisualSearchReport(
     List<VisualSearchHit> Hits,
     double PreprocessMs,
@@ -20,19 +25,32 @@ public sealed record VisualSearchReport(
     public double TotalMs => PreprocessMs + EmbedMs + VectorSearchMs + DbLookupMs + RerankMs;
 }
 
+public sealed record VisualUnifiedSearchReport(
+    VisualSearchReport PanelReport,
+    List<VisualStyleSearchHit> StyleHits,
+    double StyleEmbedMs,
+    double StyleSearchMs,
+    bool StyleSearchExecuted)
+{
+    public double TotalMs => PanelReport.TotalMs + StyleEmbedMs + StyleSearchMs;
+}
+
 /// <summary>
-/// 純 CPU + MMap 視覺查詢引擎（0 VRAM、低記憶體佔用），支援自動去黑/白邊與低信心 Multi-Crop 精排。
+/// 純 CPU + MMap 視覺查詢引擎（0 VRAM、低記憶體佔用），支援自動去黑/白邊、低信心 Multi-Crop 精排與 Kaloscope 3.0 人物畫風一次雙查。
 /// </summary>
 public sealed class VisualSearchEngine : IDisposable
 {
     private readonly IVisualEmbedder _cpuEmbedder;
     private readonly ShardedVectorStore _mmapStore;
+    private readonly IVisualEmbedder? _styleCpuEmbedder;
+    private readonly ShardedVectorStore? _styleMmapStore;
     private readonly VisualIndexDatabase _db;
 
     public VisualSearchEngine(VisualSearchPaths paths)
         : this(
             paths,
-            CreateDefaultCpuEmbedder(paths.EmbedModelPath))
+            CreateDefaultCpuEmbedder(paths.EmbedModelPath),
+            CreateOptionalStyleCpuEmbedder(paths))
     {
     }
 
@@ -42,10 +60,23 @@ public sealed class VisualSearchEngine : IDisposable
         return new SscdFeatureEmbedder(embedModelPath, useDirectMl: false);
     }
 
+    private static KaloscopeStyleEmbedder? CreateOptionalStyleCpuEmbedder(VisualSearchPaths paths)
+    {
+        if (!paths.IsStyleModelReady() || !paths.HasAnyStyleShard())
+        {
+            return null;
+        }
+        VisualNativeLoader.EnsureLoaded();
+        return new KaloscopeStyleEmbedder(paths.StyleModelPath, useDirectMl: false);
+    }
+
     /// <summary>
     /// 供單元測試注入 Mock Embedder 的建構子。
     /// </summary>
-    public VisualSearchEngine(VisualSearchPaths paths, IVisualEmbedder cpuEmbedder)
+    public VisualSearchEngine(
+        VisualSearchPaths paths,
+        IVisualEmbedder cpuEmbedder,
+        IVisualEmbedder? styleCpuEmbedder = null)
     {
         if (!File.Exists(paths.DatabasePath))
             throw new FileNotFoundException("尚未建立視覺搜尋索引資料庫。", paths.DatabasePath);
@@ -53,8 +84,14 @@ public sealed class VisualSearchEngine : IDisposable
         VisualNativeLoader.EnsureLoaded();
         _cpuEmbedder = cpuEmbedder;
         _mmapStore = new ShardedVectorStore(paths, cpuEmbedder.Dimensions, readOnlyMmap: true);
+        _styleCpuEmbedder = styleCpuEmbedder;
+        _styleMmapStore = styleCpuEmbedder != null && paths.HasAnyStyleShard()
+            ? new ShardedVectorStore(paths, styleCpuEmbedder.Dimensions, readOnlyMmap: true, shardPrefix: "style")
+            : null;
         _db = new VisualIndexDatabase(paths.DatabasePath, readOnly: true);
     }
+
+    public bool IsStyleSearchAvailable => _styleCpuEmbedder != null && _styleMmapStore != null && _styleMmapStore.HasAnyVectors;
 
     public VisualSearchReport SearchImage(
         SKBitmap queryBitmap,
@@ -63,9 +100,52 @@ public sealed class VisualSearchEngine : IDisposable
         bool enableMultiCropRerank = true,
         float rerankThreshold = 0.72f)
     {
-        var swPre = Stopwatch.StartNew();
         using var processed = trimBorders ? TrimSolidBorders(queryBitmap) : queryBitmap.Copy();
         using var processedImg = SKImage.FromBitmap(processed);
+        return SearchPanelsCore(processedImg, topK, enableMultiCropRerank, rerankThreshold, borderTrimMs: 0);
+    }
+
+    /// <summary>
+    /// 一次搜尋：共用去邊後的查詢圖片，連續完成「原頁分鏡（SSCD）」與「相似人物畫風（Kaloscope 3.0）」雙路比對（0 VRAM）。
+    /// </summary>
+    public VisualUnifiedSearchReport SearchUnified(
+        SKBitmap queryBitmap,
+        int panelTopK = 12,
+        int styleTopK = 40,
+        bool trimBorders = true,
+        bool enableMultiCropRerank = true,
+        float rerankThreshold = 0.72f,
+        bool includeStyleSearch = true)
+    {
+        var swTrim = Stopwatch.StartNew();
+        using var processed = trimBorders ? TrimSolidBorders(queryBitmap) : queryBitmap.Copy();
+        using var processedImg = SKImage.FromBitmap(processed);
+        swTrim.Stop();
+
+        var panelReport = SearchPanelsCore(
+            processedImg,
+            panelTopK,
+            enableMultiCropRerank,
+            rerankThreshold,
+            borderTrimMs: swTrim.Elapsed.TotalMilliseconds);
+
+        if (!includeStyleSearch || !IsStyleSearchAvailable)
+        {
+            return new VisualUnifiedSearchReport(panelReport, [], 0, 0, StyleSearchExecuted: false);
+        }
+
+        var (styleHits, styleEmbedMs, styleSearchMs) = SearchStyleCore(processed, processedImg, styleTopK);
+        return new VisualUnifiedSearchReport(panelReport, styleHits, styleEmbedMs, styleSearchMs, StyleSearchExecuted: true);
+    }
+
+    private VisualSearchReport SearchPanelsCore(
+        SKImage processedImg,
+        int topK,
+        bool enableMultiCropRerank,
+        float rerankThreshold,
+        double borderTrimMs)
+    {
+        var swPre = Stopwatch.StartNew();
         var chw = VisualImagePreprocess.CreateCropNormalizedChw(
             processedImg,
             new SKRect(0, 0, processedImg.Width, processedImg.Height),
@@ -110,12 +190,66 @@ public sealed class VisualSearchEngine : IDisposable
 
         return new VisualSearchReport(
             candidates.Take(topK).ToList(),
-            swPre.Elapsed.TotalMilliseconds,
+            borderTrimMs + swPre.Elapsed.TotalMilliseconds,
             swEmb.Elapsed.TotalMilliseconds,
             swVec.Elapsed.TotalMilliseconds,
             swDb.Elapsed.TotalMilliseconds,
             rerankMs,
             rerankTriggered);
+    }
+
+    private (List<VisualStyleSearchHit> Hits, double EmbedMs, double SearchMs) SearchStyleCore(
+        SKBitmap processedBmp,
+        SKImage processedImg,
+        int styleTopK)
+    {
+        if (_styleCpuEmbedder == null || _styleMmapStore == null)
+        {
+            return ([], 0, 0);
+        }
+
+        var swEmb = Stopwatch.StartNew();
+        bool isGray = VisualImagePreprocess.IsGrayscaleBitmap(processedBmp);
+        var chws = new List<float[]>(isGray ? 1 : 2)
+        {
+            VisualImagePreprocess.CreateStyleCenterCropNormalizedChw(processedImg, null, _styleCpuEmbedder.InputSize, toGrayscale: isGray),
+        };
+        if (!isGray)
+        {
+            chws.Add(VisualImagePreprocess.CreateStyleCenterCropNormalizedChw(processedImg, null, _styleCpuEmbedder.InputSize, toGrayscale: true));
+        }
+
+        var queryVecs = _styleCpuEmbedder.EmbedPreprocessedBatch(chws);
+        swEmb.Stop();
+
+        var swSearch = Stopwatch.StartNew();
+        int fetchK = Math.Max(styleTopK * 4, 80);
+        var combinedRaw = new List<(ulong VecId, float Distance)>();
+        foreach (var qv in queryVecs)
+        {
+            combinedRaw.AddRange(_styleMmapStore.SearchAllShards(qv, fetchK));
+        }
+
+        var metaMap = _db.GetStyleVectorsByIds(combinedRaw.Select(h => (long)h.VecId));
+        var bestByManga = new Dictionary<long, VisualStyleSearchHit>();
+        foreach (var (vecId, dist) in combinedRaw)
+        {
+            if (!metaMap.TryGetValue((long)vecId, out var meta) || meta.IsDeleted) continue;
+
+            float sim = 1f - dist;
+            if (!bestByManga.TryGetValue(meta.MangaId, out var existing) || sim > existing.Similarity)
+            {
+                bestByManga[meta.MangaId] = new VisualStyleSearchHit(sim, meta, meta.Variant);
+            }
+        }
+
+        var hits = bestByManga.Values
+            .OrderByDescending(h => h.Similarity)
+            .Take(styleTopK)
+            .ToList();
+        swSearch.Stop();
+
+        return (hits, swEmb.Elapsed.TotalMilliseconds, swSearch.Elapsed.TotalMilliseconds);
     }
 
     private List<VisualSearchHit> RerankWithMultiCrop(float[] queryVec, List<VisualSearchHit> candidates)
@@ -201,6 +335,32 @@ public sealed class VisualSearchEngine : IDisposable
     }
 
     /// <summary>
+    /// 產生作品代表封面（第 1 頁）縮圖 JPEG，供人物畫風命中卡顯示。
+    /// </summary>
+    public static byte[]? RenderCoverPreviewJpeg(string mangaPath, int maxWidth = 340)
+    {
+        var item = VisualComicReader.TryCreateItem(mangaPath);
+        if (item == null) return null;
+
+        var first = VisualComicReader.StreamSampleRawPages(0, item, maxSamples: 1).FirstOrDefault();
+        if (first == null) return null;
+
+        using var bmp = SKBitmap.Decode(first.Bytes);
+        if (bmp == null) return null;
+
+        float scale = Math.Min(1f, (float)maxWidth / bmp.Width);
+        int w = Math.Max(1, (int)Math.Round(bmp.Width * scale));
+        int h = Math.Max(1, (int)Math.Round(bmp.Height * scale));
+
+        using var resized = bmp.Resize(new SKImageInfo(w, h, SKColorType.Rgba8888, SKAlphaType.Opaque), new SKSamplingOptions(SKFilterMode.Linear, SKMipmapMode.None));
+        if (resized == null) return null;
+
+        using var outImg = SKImage.FromBitmap(resized);
+        using var encoded = outImg.Encode(SKEncodedImageFormat.Jpeg, 85);
+        return encoded.ToArray();
+    }
+
+    /// <summary>
     /// 自動偵測並裁切截圖四周純黑／純白留白邊框。
     /// </summary>
     public static SKBitmap TrimSolidBorders(SKBitmap src)
@@ -260,6 +420,8 @@ public sealed class VisualSearchEngine : IDisposable
     {
         _cpuEmbedder.Dispose();
         _mmapStore.Dispose();
+        _styleCpuEmbedder?.Dispose();
+        _styleMmapStore?.Dispose();
         _db.Dispose();
     }
 }

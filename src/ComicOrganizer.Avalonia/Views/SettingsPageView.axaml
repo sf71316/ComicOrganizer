@@ -675,6 +675,18 @@
                             VerticalAlignment="Center" />
             </Grid>
 
+            <Grid ColumnDefinitions="*,Auto">
+              <StackPanel Grid.Column="0" Spacing="2" Margin="0,0,16,0">
+                <TextBlock Text="啟用人物畫風／相似畫師索引（Kaloscope 3.0，選配）" Classes="field-label" />
+                <TextBlock Text="搭配下方 style_encoder.onnx，丟一次圖即可同時找回原頁與「畫風最相似的作品與作者」；增量更新時僅抽樣補建畫風雙向量（原色＋灰階），不重算舊分鏡。"
+                           Classes="field-hint"
+                           TextWrapping="Wrap" />
+              </StackPanel>
+              <ToggleSwitch Grid.Column="1"
+                            IsChecked="{Binding VisualSearchEnableStyleIndex}"
+                            VerticalAlignment="Center" />
+            </Grid>
+
             <Border CornerRadius="10"
                     Padding="12,10"
                     BorderThickness="1"
@@ -765,6 +777,30 @@
                           Content="📁 匯入本機"
                           IsEnabled="{Binding !IsDownloadingVisualModel}"
                           Command="{Binding ImportHeadModelCommand}"
+                          Padding="10,6" />
+                </Grid>
+
+                <!-- 模型 4：style_encoder.onnx（選配 · Kaloscope 3.0 人物畫風） -->
+                <Grid ColumnDefinitions="190,*,Auto,Auto" ColumnSpacing="8">
+                  <StackPanel Grid.Column="0" VerticalAlignment="Center" Spacing="2">
+                    <TextBlock Text="4. style_encoder.onnx (選配)" FontWeight="SemiBold" FontSize="12.5" />
+                    <TextBlock Text="{Binding StyleModelStatusText}"
+                               Foreground="{Binding StyleModelStatusBrush}"
+                               FontSize="11.5" />
+                  </StackPanel>
+                  <TextBox Grid.Column="1"
+                           Text="{Binding VisualSearchStyleModelUrl}"
+                           PlaceholderText="填入下載網址（或右側匯入本機 style_encoder.onnx）"
+                           VerticalAlignment="Center" />
+                  <Button Grid.Column="2"
+                          Content="⬇️ 下載"
+                          IsEnabled="{Binding !IsDownloadingVisualModel}"
+                          Command="{Binding DownloadStyleModelCommand}"
+                          Padding="10,6" />
+                  <Button Grid.Column="3"
+                          Content="📁 匯入本機"
+                          IsEnabled="{Binding !IsDownloadingVisualModel}"
+                          Command="{Binding ImportStyleModelCommand}"
                           Padding="10,6" />
                 </Grid>
 
