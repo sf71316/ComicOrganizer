@@ -65,6 +65,7 @@ public sealed class AppDataContext : IDisposable
 
         IsDarkTheme = ResolveInitialDarkTheme(Preferences.Theme);
         CurrentAccentName = NormalizeAccentName(Preferences.AccentColor);
+        UiLocalization.SetLanguage(Preferences.Language);
 
         _metaStore = new Lazy<IAssetMetaStore>(CreateMetaStore);
         _thumbStore = new Lazy<IThumbStore>(() => new FileSystemThumbStore(Path.Combine(DataDirectory, "thumbs")));
@@ -156,6 +157,19 @@ public sealed class AppDataContext : IDisposable
 
     public event Action? SettingsChanged;
 
+    /// <summary>跨視窗請求主程式切至漫畫庫畫廊並套用指定 DSL 篩選（例如從獨立閱讀器導回作者畫廊）。</summary>
+    public event Action<string>? OpenGalleryDslRequested;
+
+    public void RequestOpenGalleryDsl(string dsl)
+    {
+        if (string.IsNullOrWhiteSpace(dsl))
+        {
+            return;
+        }
+
+        OpenGalleryDslRequested?.Invoke(dsl.Trim());
+    }
+
     public static Color GetAccentPreviewColor(string accentName)
     {
         return AccentThemes.TryGetValue(accentName, out var theme)
@@ -229,7 +243,25 @@ public sealed class AppDataContext : IDisposable
         Directory.CreateDirectory(DataDirectory);
         _preferencesManager.Save(prefs);
         Preferences = prefs;
+        UiLocalization.SetLanguage(prefs.Language);
         SettingsChanged?.Invoke();
+    }
+
+    /// <summary>
+    /// 僅更新內建閱讀器的記憶視窗尺寸與最大化狀態（唯讀資料庫模式略過）。
+    /// </summary>
+    public void TrySaveReaderWindowBounds(int? width, int? height, bool isMaximized)
+    {
+        if (IsReadOnlyDatabase)
+        {
+            return;
+        }
+
+        Preferences.ReaderWindowWidth = width;
+        Preferences.ReaderWindowHeight = height;
+        Preferences.ReaderWindowMaximized = isMaximized;
+        Directory.CreateDirectory(DataDirectory);
+        _preferencesManager.Save(Preferences);
     }
 
     public void NotifySettingsChanged() => SettingsChanged?.Invoke();

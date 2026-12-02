@@ -3,6 +3,7 @@ using System.ComponentModel;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Media;
+using ComicOrganizer.Avalonia.Services;
 using ComicOrganizer.Avalonia.ViewModels;
 
 namespace ComicOrganizer.Avalonia.Views.Controls;
@@ -39,6 +40,35 @@ public abstract class GalleryItemControlBase : UserControl
     {
         ArgumentNullException.ThrowIfNull(innerRoot);
         innerRoot.DataContext = IsolatedDataContext;
+    }
+
+    /// <summary>掛載右鍵選單開啟動態語系同步（與待挑書籃文字同步）。</summary>
+    protected void WireContextMenuLocalization(Control rootWithMenu)
+    {
+        if (rootWithMenu.ContextMenu is not { } menu)
+        {
+            return;
+        }
+
+        menu.Opening += (_, _) =>
+        {
+            if (_boundItem != null)
+            {
+                ApplyBasketState(_boundItem);
+            }
+            UiLocalization.LocalizeMenuItems(menu.Items);
+        };
+    }
+
+    protected static void UpdateBasketMenuHeader(MenuItem basketMenuItem, bool inBasket)
+    {
+        string header = inBasket
+            ? UiLocalization.T("✓ 移出待挑書籃", "✓ Remove from Basket")
+            : UiLocalization.T("📌 加入待挑書籃", "📌 Add to Basket");
+        if (!string.Equals(basketMenuItem.Header as string, header, StringComparison.Ordinal))
+        {
+            basketMenuItem.Header = header;
+        }
     }
 
     protected override void OnDataContextChanged(EventArgs e)

@@ -111,6 +111,7 @@ public sealed partial class DataManagementPageViewModel : ViewModelBase, IDispos
     private readonly IThumbStore _thumbStore;
     private readonly SkiaCoverService _coverService;
     private readonly ISukiToastManager? _toastManager;
+    private readonly WorkBasketViewModel? _workBasket;
     private readonly Func<Action, Task> _runOnUiAsync;
     private readonly RebuildProgressTracker _tracker;
 
@@ -126,13 +127,15 @@ public sealed partial class DataManagementPageViewModel : ViewModelBase, IDispos
         AppDataContext dataContext,
         SkiaCoverService coverService,
         Func<Action, Task>? runOnUiAsync = null,
-        bool autoLoad = true)
+        bool autoLoad = true,
+        WorkBasketViewModel? workBasket = null)
     {
         _dataContext = dataContext ?? throw new ArgumentNullException(nameof(dataContext));
         _store = dataContext.MetaStore;
         _thumbStore = dataContext.ThumbStore;
         _coverService = coverService ?? throw new ArgumentNullException(nameof(coverService));
         _toastManager = dataContext.ToastManager;
+        _workBasket = workBasket;
         _runOnUiAsync = runOnUiAsync ?? ExploreCardVmBase.DefaultRunOnUiAsync;
 
         // 唯讀資料庫下僅追蹤記憶體內進度，避免 RebuildProgressTracker.Start 寫入 app_state 時觸發唯讀例外；autoLoad=false 時延遲讀取 app_state
@@ -1131,6 +1134,7 @@ public sealed partial class DataManagementPageViewModel : ViewModelBase, IDispos
     {
         if (_disposed) return;
         _disposed = true;
+        CancelAndDisposeDedup();
         _tracker.StateChanged -= OnTrackerStateChanged;
         _tracker.Cancel();
     }

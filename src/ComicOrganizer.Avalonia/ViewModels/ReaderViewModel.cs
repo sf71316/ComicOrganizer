@@ -21,6 +21,20 @@ public enum ReaderDrawerTab
     Enhancement = 3
 }
 
+/// <summary>同視窗切換上下本作品時保留的閱讀器工作階段狀態快照。</summary>
+public sealed record ReaderViewSessionSnapshot(
+    ReaderViewMode ViewMode,
+    ReaderZoomMode ZoomMode,
+    bool IsRightToLeft,
+    bool IsDualPageCoverStandalone,
+    bool IsGaplessWebtoon,
+    bool IsTranslationEnabled,
+    bool IsFullscreen,
+    bool IsHudVisible,
+    bool IsDrawerOpen,
+    ReaderDrawerTab ActiveDrawerTab,
+    ReaderImageEnhancementOptions EnhancementOptions);
+
 public sealed partial class ReaderThumbnailItemVm : ObservableObject, IDisposable
 {
     private readonly Action<int> _onSelect;
@@ -152,6 +166,12 @@ public sealed partial class ReaderViewModel : ViewModelBase, IDisposable
     private readonly SemaphoreSlim _thumbThrottle = new(2, 2);
     private readonly Func<Action, Task> _runOnUiAsync;
 
+    public (int Width, int Height)? ProbeInitialPageDimensions()
+        => SkiaPageRenderer.TryProbePageDimensions(_source, CurrentPageIndex);
+
+    private readonly ReaderBoundaryNavigationGuard _boundaryGuard;
+    private CancellationTokenSource? _boundaryHintCts;
+
     private bool _readRecorded;
     private bool _suppressSliderSync;
     private bool _suppressOptionSync;
@@ -164,10 +184,13 @@ public sealed partial class ReaderViewModel : ViewModelBase, IDisposable
         string? authorOverride = null,
         Func<Action, Task>? runOnUiAsync = null,
         int? initialPageZeroBasedOverride = null,
-        (float X, float Y, float W, float H)? initialHighlightBox = null)
+        (float X, float Y, float W, float H)? initialHighlightBox = null,
+        ReaderViewSessionSnapshot? inheritSession = null,
+        Func<DateTime>? utcNowProvider = null)
     {
         _dataContext = dataContext ?? throw new ArgumentNullException(nameof(dataContext));
         ArgumentException.ThrowIfNullOrWhiteSpace(sourcePath);
+        _boundaryGuard = new ReaderBoundaryNavigationGuard(utcNowProvider: utcNowProvider);
 
         _runOnUiAsync = runOnUiAsync ?? (action =>
         {
@@ -186,6 +209,7 @@ public sealed partial class ReaderViewModel : ViewModelBase, IDisposable
         _dataContext.SettingsChanged += OnDataContextSettingsChanged;
 
         SourceRootPath = _source.RootPath;
+        SiblingContext = ReaderSiblingResolver.Resolve(SourceRootPath);
         PageCount = _source.PageCount;
         MaxPageOneBased = Math.Max(1, PageCount);
 
@@ -197,15 +221,19 @@ public sealed partial class ReaderViewModel : ViewModelBase, IDisposable
             : (!string.IsNullOrWhiteSpace(metaView?.Title) ? metaView.Title : _source.DisplayName);
 
         var authorPart = !string.IsNullOrWhiteSpace(authorOverride)
-            ? authorOverride
-            : metaView?.AuthorMainName;
+            ? authorOverride.Trim()
+            : (!string.IsNullOrWhiteSpace(metaView?.AuthorMainName)
+                ? metaView!.AuthorMainName!.Trim()
+                : ResolveFallbackAuthorName(SourceRootPath, WorkTitle));
+
+        AuthorDisplayName = authorPart ?? string.Empty;
+        AuthorInfoTooltip = BuildAuthorTooltip(AuthorDisplayName, metaView?.AuthorId);
+
         var formatPart = Path.GetExtension(SourceRootPath);
         if (string.IsNullOrEmpty(formatPart)) formatPart = "資料夾";
         else formatPart = formatPart.TrimStart('.').ToUpperInvariant();
 
-        WorkSubtitle = string.IsNullOrWhiteSpace(authorPart)
-            ? $"{formatPart} • {PageCount} 頁"
-            : $"{authorPart} • {formatPart} • {PageCount} 頁";
+        WorkSubtitle = $"{formatPart} • {PageCount} 頁";
 
         IsReadOnlyDatabase = _dataContext.IsReadOnlyDatabase;
 
@@ -232,19 +260,59 @@ public sealed partial class ReaderViewModel : ViewModelBase, IDisposable
         _sliderPageOneBased = PageCount > 0 ? _currentPageIndex + 1 : 1;
 
         ApplyUserPreferencesDefaults();
+        if (inheritSession != null)
+        {
+            ApplyInheritedSession(inheritSession);
+        }
         InitializeOcrEngineOptions();
         LoadInitialBookmarks();
         BuildThumbnailList();
         SyncThumbnailSelection();
         RefreshBookmarkFlagForCurrentPage();
         RefreshOcrInspectorForCurrentPage();
-        ApplyPresetInternal(ReaderImageEnhancementPreset.Off, syncOptions: true);
+        if (inheritSession != null)
+        {
+            SyncEnhancementFromViewport(inheritSession.EnhancementOptions);
+        }
+        else
+        {
+            ApplyPresetInternal(ReaderImageEnhancementPreset.Off, syncOptions: true);
+        }
     }
+
+    private void ApplyInheritedSession(ReaderViewSessionSnapshot session)
+    {
+        ViewMode = session.ViewMode;
+        ZoomMode = session.ZoomMode;
+        IsRightToLeft = session.IsRightToLeft;
+        IsDualPageCoverStandalone = session.IsDualPageCoverStandalone;
+        IsGaplessWebtoon = session.IsGaplessWebtoon;
+        IsTranslationEnabled = session.IsTranslationEnabled;
+        IsFullscreen = session.IsFullscreen;
+        IsHudVisible = session.IsHudVisible;
+        IsDrawerOpen = session.IsDrawerOpen;
+        ActiveDrawerTab = session.ActiveDrawerTab;
+    }
+
+    public ReaderViewSessionSnapshot CaptureSessionSnapshot()
+        => new(
+            ViewMode,
+            ZoomMode,
+            IsRightToLeft,
+            IsDualPageCoverStandalone,
+            IsGaplessWebtoon,
+            IsTranslationEnabled,
+            IsFullscreen,
+            IsHudVisible,
+            IsDrawerOpen,
+            ActiveDrawerTab,
+            EnhancementOptions);
 
     private void ApplyUserPreferencesDefaults()
     {
         var prefs = _dataContext.Preferences;
         IsRightToLeft = !string.Equals(prefs.DefaultReadingDirection, "ltr", StringComparison.OrdinalIgnoreCase);
+        IsDualPageCoverStandalone = prefs.DualPageSpreadFromCover;
 
         if (Enum.TryParse<ComicOrganizer.App.UI.ReaderViewMode>(prefs.DefaultReaderViewMode, ignoreCase: true, out var viewMode))
         {
@@ -260,6 +328,7 @@ public sealed partial class ReaderViewModel : ViewModelBase, IDisposable
     public AppDataContext DataContext => _dataContext;
     public ReaderPagePipeline Pipeline => _pipeline;
     public string SourceRootPath { get; }
+    public ReaderSiblingContext SiblingContext { get; }
     public int PageCount { get; }
     public int MaxPageOneBased { get; }
     public bool IsReadOnlyDatabase { get; }
@@ -267,6 +336,12 @@ public sealed partial class ReaderViewModel : ViewModelBase, IDisposable
 
     public string WorkTitle { get; }
     public string WorkSubtitle { get; }
+    public string AuthorDisplayName { get; }
+    public bool HasAuthorInfo => !string.IsNullOrWhiteSpace(AuthorDisplayName);
+    public string AuthorInfoTooltip { get; }
+    public string OpenAuthorGalleryTooltip => HasAuthorInfo
+        ? $"讓主程式切至畫廊並顯示「{AuthorDisplayName}」的全部作品（閱讀器保持開啟）"
+        : string.Empty;
 
     public string ReadOnlyBadgeText => IsReadOnlyDatabase ? "🔒 共用庫唯讀（進度/書籤僅存本機工作階段）" : "";
     public string LlmSummaryText =>
@@ -296,6 +371,9 @@ public sealed partial class ReaderViewModel : ViewModelBase, IDisposable
 
     [ObservableProperty]
     private bool _isRightToLeft = true;
+
+    [ObservableProperty]
+    private bool _isDualPageCoverStandalone;
 
     [ObservableProperty]
     private bool _isGaplessWebtoon;
@@ -365,17 +443,56 @@ public sealed partial class ReaderViewModel : ViewModelBase, IDisposable
     [ObservableProperty]
     private double _warmPaperTint;
 
-    public string PageCounterText => PageCount == 0
-        ? "0 / 0"
-        : (ViewMode == ReaderViewMode.DualPage && CurrentPageIndex + 1 < PageCount
-            ? $"{CurrentPageIndex + 1}-{CurrentPageIndex + 2} / {PageCount}"
-            : $"{CurrentPageIndex + 1} / {PageCount}");
+    [ObservableProperty]
+    [NotifyPropertyChangedFor(nameof(HasBoundaryHint))]
+    private string _boundaryHintText = string.Empty;
+
+    public bool HasBoundaryHint => !string.IsNullOrWhiteSpace(BoundaryHintText);
+    public bool HasPreviousSibling => SiblingContext.Previous != null;
+    public bool HasNextSibling => SiblingContext.Next != null;
+    public bool HasSiblingWorks => SiblingContext.HasSiblings;
+
+    public string PreviousSiblingTooltip => SiblingContext.Previous is { } prev
+        ? $"切至同目錄上一本：《{prev.DisplayName}》(Ctrl+PageUp)"
+        : "目前已是同目錄第一本";
+
+    public string NextSiblingTooltip => SiblingContext.Next is { } next
+        ? $"切至同目錄下一本：《{next.DisplayName}》(Ctrl+PageDown)"
+        : "目前已是同目錄最後一本";
+
+    public string PageCounterText
+    {
+        get
+        {
+            if (PageCount == 0)
+            {
+                return "0 / 0";
+            }
+
+            if (ViewMode == ReaderViewMode.DualPage)
+            {
+                var spread = DualPageSpreadPlanner.GetSpreadForPage(
+                    PageCount,
+                    CurrentPageIndex,
+                    IsDualPageCoverStandalone,
+                    _pipeline.IsPageKnownWide);
+                return spread.SecondPage.HasValue
+                    ? $"{spread.FirstPage + 1}-{spread.SecondPage.Value + 1} / {PageCount}"
+                    : $"{spread.FirstPage + 1} / {PageCount}";
+            }
+
+            return $"{CurrentPageIndex + 1} / {PageCount}";
+        }
+    }
 
     public string ZoomPercentText => $"{ZoomPercent}%";
     public string DirectionToggleLabel => IsRightToLeft ? "右翻 (RTL)" : "左翻 (LTR)";
     public string DirectionToggleTooltip => IsRightToLeft
         ? "目前：日漫右翻 (RTL) — 點擊切換美漫左翻 (LTR)"
         : "目前：美漫左翻 (LTR) — 點擊切換日漫右翻 (RTL)";
+    public string DualPageCoverTooltip => IsDualPageCoverStandalone
+        ? "目前：封面獨立顯示 (1 | 2-3 | 4-5) — 點擊改為從封面起併排"
+        : "目前：從封面起併排 (1-2 | 3-4) — 點擊啟用封面獨立顯示";
     public string ContinuousGapLabel => IsGaplessWebtoon ? "韓漫無縫 (0px)" : "頁距：標準 (8px)";
     public string ContinuousGapTooltip => IsGaplessWebtoon
         ? "目前：韓漫無縫 (0px) — 點擊切換標準頁距 (8px)"
@@ -386,6 +503,7 @@ public sealed partial class ReaderViewModel : ViewModelBase, IDisposable
     public bool IsDoubleMode => ViewMode == ReaderViewMode.DualPage;
     public bool IsContinuousMode => ViewMode == ReaderViewMode.ContinuousScroll;
     public bool ShowDirectionToggle => ViewMode != ReaderViewMode.ContinuousScroll;
+    public bool ShowDualPageCoverToggle => ViewMode == ReaderViewMode.DualPage;
     public bool ShowContinuousGapToggle => ViewMode == ReaderViewMode.ContinuousScroll;
 
     public bool IsFitPageMode => ZoomMode == ReaderZoomMode.FitPage;
@@ -422,9 +540,13 @@ public sealed partial class ReaderViewModel : ViewModelBase, IDisposable
     public event Action<ReaderZoomMode>? ZoomModeResetRequested;
     public event Action<float>? ZoomStepRequested;
     public event Action<bool>? FullscreenChanged;
+    public event Action<string, int?>? SwitchWorkRequested;
+    public event Action<string>? CopyAuthorNameRequested;
 
     partial void OnCurrentPageIndexChanged(int value)
     {
+        ClearBoundaryHintAndResetGuard();
+
         if (!_suppressSliderSync)
         {
             _suppressSliderSync = true;
@@ -456,6 +578,7 @@ public sealed partial class ReaderViewModel : ViewModelBase, IDisposable
         OnPropertyChanged(nameof(IsDoubleMode));
         OnPropertyChanged(nameof(IsContinuousMode));
         OnPropertyChanged(nameof(ShowDirectionToggle));
+        OnPropertyChanged(nameof(ShowDualPageCoverToggle));
         OnPropertyChanged(nameof(ShowContinuousGapToggle));
         OnPropertyChanged(nameof(PageCounterText));
         ViewModeChanged?.Invoke(value);
@@ -474,6 +597,12 @@ public sealed partial class ReaderViewModel : ViewModelBase, IDisposable
     {
         OnPropertyChanged(nameof(DirectionToggleLabel));
         OnPropertyChanged(nameof(DirectionToggleTooltip));
+    }
+
+    partial void OnIsDualPageCoverStandaloneChanged(bool value)
+    {
+        OnPropertyChanged(nameof(DualPageCoverTooltip));
+        OnPropertyChanged(nameof(PageCounterText));
     }
 
     partial void OnIsGaplessWebtoonChanged(bool value)
@@ -617,6 +746,141 @@ public sealed partial class ReaderViewModel : ViewModelBase, IDisposable
 
     [RelayCommand]
     private void ToggleDirection() => IsRightToLeft = !IsRightToLeft;
+
+    [RelayCommand]
+    private void ToggleDualPageCoverStandalone() => IsDualPageCoverStandalone = !IsDualPageCoverStandalone;
+
+    [RelayCommand]
+    private void CopyAuthorName()
+    {
+        if (!HasAuthorInfo)
+        {
+            return;
+        }
+
+        CopyAuthorNameRequested?.Invoke(AuthorDisplayName);
+        ShowTransientBoundaryHint($"✓ 已複製作者名稱：{AuthorDisplayName}");
+    }
+
+    [RelayCommand]
+    private void OpenAuthorInGallery()
+    {
+        if (!HasAuthorInfo)
+        {
+            return;
+        }
+
+        string dsl = SearchQueryParser.BuildFieldToken("artist", AuthorDisplayName);
+        if (string.IsNullOrWhiteSpace(dsl))
+        {
+            return;
+        }
+
+        _dataContext.RequestOpenGalleryDsl(dsl);
+        ShowTransientBoundaryHint($"🖼 已在主程式畫廊導向作者：《{AuthorDisplayName}》");
+    }
+
+    [RelayCommand]
+    private void OpenPreviousSibling()
+    {
+        if (SiblingContext.Previous is { } prev)
+        {
+            ClearBoundaryHintAndResetGuard();
+            SwitchWorkRequested?.Invoke(prev.Path, 0);
+        }
+        else
+        {
+            ShowTransientBoundaryHint("目前已是同目錄第一本");
+        }
+    }
+
+    [RelayCommand]
+    private void OpenNextSibling()
+    {
+        if (SiblingContext.Next is { } next)
+        {
+            ClearBoundaryHintAndResetGuard();
+            SwitchWorkRequested?.Invoke(next.Path, 0);
+        }
+        else
+        {
+            ShowTransientBoundaryHint("目前已是同目錄最後一本");
+        }
+    }
+
+    /// <summary>
+    /// 處理末頁再往後翻或首頁再往前翻的兩段確認：首次顯示浮動提示，確認視窗內再按一次即切換作品。
+    /// </summary>
+    public bool HandleBoundaryTurnAttempt(bool isNext)
+    {
+        if (_disposed)
+        {
+            return false;
+        }
+
+        var direction = isNext ? ReaderBoundaryDirection.Next : ReaderBoundaryDirection.Previous;
+        var target = isNext ? SiblingContext.Next : SiblingContext.Previous;
+        var result = _boundaryGuard.TryAdvance(direction, target);
+
+        if (result.ShouldSwitch && result.TargetWork != null)
+        {
+            ClearBoundaryHintAndResetGuard();
+            SwitchWorkRequested?.Invoke(result.TargetWork.Path, 0);
+            return true;
+        }
+
+        if (!string.IsNullOrWhiteSpace(result.HintMessage))
+        {
+            ShowTransientBoundaryHint(result.HintMessage);
+        }
+
+        return false;
+    }
+
+    private void ClearBoundaryHintAndResetGuard()
+    {
+        _boundaryGuard.Reset();
+        _boundaryHintCts?.Cancel();
+        _boundaryHintCts?.Dispose();
+        _boundaryHintCts = null;
+        if (!string.IsNullOrEmpty(BoundaryHintText))
+        {
+            BoundaryHintText = string.Empty;
+        }
+    }
+
+    private void ShowTransientBoundaryHint(string message)
+    {
+        _boundaryHintCts?.Cancel();
+        _boundaryHintCts?.Dispose();
+        var cts = new CancellationTokenSource();
+        _boundaryHintCts = cts;
+        BoundaryHintText = message;
+
+        _ = Task.Run(async () =>
+        {
+            try
+            {
+                await Task.Delay(TimeSpan.FromSeconds(4), cts.Token).ConfigureAwait(false);
+                if (!cts.IsCancellationRequested && !_disposed)
+                {
+                    await _runOnUiAsync(() =>
+                    {
+                        if (!cts.IsCancellationRequested && !_disposed)
+                        {
+                            BoundaryHintText = string.Empty;
+                        }
+                    }).ConfigureAwait(false);
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        });
+    }
 
     [RelayCommand]
     private void ToggleContinuousGap() => IsGaplessWebtoon = !IsGaplessWebtoon;
@@ -1061,7 +1325,18 @@ public sealed partial class ReaderViewModel : ViewModelBase, IDisposable
     {
         if (pageIndex == CurrentPageIndex)
         {
-            _ = _runOnUiAsync(RefreshOcrInspectorForCurrentPage);
+            _ = _runOnUiAsync(() =>
+            {
+                RefreshOcrInspectorForCurrentPage();
+                if (ViewMode == ReaderViewMode.DualPage)
+                {
+                    OnPropertyChanged(nameof(PageCounterText));
+                }
+            });
+        }
+        else if (ViewMode == ReaderViewMode.DualPage && Math.Abs(pageIndex - CurrentPageIndex) <= 1)
+        {
+            _ = _runOnUiAsync(() => OnPropertyChanged(nameof(PageCounterText)));
         }
     }
 
@@ -1127,6 +1402,60 @@ public sealed partial class ReaderViewModel : ViewModelBase, IDisposable
         }
     }
 
+    private static string? ResolveFallbackAuthorName(string sourceRootPath, string workTitle)
+    {
+        string fileName = Path.GetFileName(sourceRootPath);
+        var fromFile = FilenameMetadataParser.ParseWorkName(fileName);
+        if (!string.IsNullOrWhiteSpace(fromFile.AuthorMainName))
+        {
+            return fromFile.AuthorMainName.Trim();
+        }
+
+        var fromTitle = FilenameMetadataParser.ParseWorkName(workTitle);
+        return string.IsNullOrWhiteSpace(fromTitle.AuthorMainName)
+            ? null
+            : fromTitle.AuthorMainName.Trim();
+    }
+
+    private string BuildAuthorTooltip(string authorName, long? authorId)
+    {
+        if (string.IsNullOrWhiteSpace(authorName))
+        {
+            return string.Empty;
+        }
+
+        var lines = new List<string> { $"作者：{authorName}" };
+        if (authorId.HasValue)
+        {
+            try
+            {
+                var info = _dataContext.MetaStore.GetAuthorInfo(authorId.Value);
+                if (info != null)
+                {
+                    if (info.Aliases.Count > 0)
+                    {
+                        var aliasText = string.Join(" / ", info.Aliases.Select(a => a.Name).Distinct(StringComparer.OrdinalIgnoreCase).Take(4));
+                        if (!string.IsNullOrWhiteSpace(aliasText))
+                        {
+                            lines.Add($"別名：{aliasText}");
+                        }
+                    }
+
+                    if (info.TotalWorks > 0)
+                    {
+                        lines.Add($"館藏作品：{info.TotalWorks:N0} 本");
+                    }
+                }
+            }
+            catch
+            {
+            }
+        }
+
+        lines.Add("點擊複製作者名稱");
+        return string.Join(Environment.NewLine, lines);
+    }
+
     private WorkDetail? TryLoadWorkDetail(string path)
     {
         try { return _dataContext.MetaStore.GetWorkDetail(path); }
@@ -1149,6 +1478,9 @@ public sealed partial class ReaderViewModel : ViewModelBase, IDisposable
     {
         if (_disposed) return;
         _disposed = true;
+        _boundaryHintCts?.Cancel();
+        _boundaryHintCts?.Dispose();
+        _boundaryHintCts = null;
 
         PersistSessionProgressIfAllowed();
 

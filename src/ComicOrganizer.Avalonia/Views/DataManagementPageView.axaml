@@ -572,6 +572,321 @@
         </Border>
       </TabItem>
 
+      <!-- Tab 4: 重複作品偵測與去重 -->
+      <TabItem Header="🔍 重複作品去重">
+        <Border Classes="dm-tab-body">
+          <Grid RowDefinitions="Auto,Auto,*,Auto" RowSpacing="10">
+            <!-- 頂部：三層漏斗開關與掃描控制 -->
+            <suki:GlassCard Grid.Row="0" CornerRadius="12" Padding="14">
+              <StackPanel Spacing="10">
+                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                  <StackPanel Grid.Column="0" Spacing="6">
+                    <TextBlock Text="🔍 三層漏斗重複作品偵測" FontSize="15" FontWeight="Bold" />
+                    <WrapPanel Orientation="Horizontal">
+                      <CheckBox Content="Tier 1 完全相同（大小 + 雜湊 / 圖搜漫指紋）"
+                                IsChecked="{Binding DedupEnableExactHash, Mode=TwoWay}"
+                                Margin="0,0,16,4" />
+                      <CheckBox Content="Tier 2 視覺相似（封面 64-bit dHash）"
+                                IsChecked="{Binding DedupEnableVisualSimilar, Mode=TwoWay}"
+                                Margin="0,0,16,4" />
+                      <CheckBox Content="Tier 3 標題相似（剝除括號與版本標記）"
+                                IsChecked="{Binding DedupEnableTitleSimilar, Mode=TwoWay}"
+                                Margin="0,0,12,4" />
+                    </WrapPanel>
+                  </StackPanel>
+
+                  <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                    <Button Classes="Flat"
+                            Padding="14,7"
+                            IsEnabled="{Binding CanStartDedupScan}"
+                            Command="{Binding ScanDuplicatesCommand}">
+                      <TextBlock Text="🔍 開始掃描重複作品" FontSize="12.5" FontWeight="SemiBold" />
+                    </Button>
+                    <Button Classes="Outlined"
+                            Padding="10,7"
+                            IsVisible="{Binding IsDedupScanning}"
+                            Command="{Binding CancelDedupScanCommand}">
+                      <TextBlock Text="⏹ 取消" FontSize="12" />
+                    </Button>
+                  </StackPanel>
+                </Grid>
+
+                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                  <TextBlock Grid.Column="0"
+                             Text="{Binding DedupSummaryText}"
+                             FontSize="12"
+                             Opacity="0.86"
+                             TextWrapping="Wrap" />
+                  <TextBlock Grid.Column="1"
+                             Text="{Binding DedupPhaseText}"
+                             FontSize="11.5"
+                             Opacity="0.72"
+                             VerticalAlignment="Center" />
+                </Grid>
+                <ProgressBar Minimum="0"
+                             Maximum="100"
+                             Value="{Binding DedupProgressPercent}"
+                             Height="5"
+                             IsVisible="{Binding IsDedupScanning}" />
+              </StackPanel>
+            </suki:GlassCard>
+
+            <!-- 篩選與快速勾選列 -->
+            <Grid Grid.Row="1" ColumnDefinitions="*,Auto" ColumnSpacing="10">
+              <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                <ToggleButton Classes="Outlined"
+                              Padding="10,4"
+                              IsChecked="{Binding IsDedupFilterAll, Mode=OneWay}"
+                              Command="{Binding SetDedupTierFilterCommand}"
+                              CommandParameter="0">
+                  <TextBlock Text="全部層級" FontSize="12" />
+                </ToggleButton>
+                <ToggleButton Classes="Outlined"
+                              Padding="10,4"
+                              IsChecked="{Binding IsDedupFilterExact, Mode=OneWay}"
+                              Command="{Binding SetDedupTierFilterCommand}"
+                              CommandParameter="1">
+                  <TextBlock Text="💯 完全相同" FontSize="12" />
+                </ToggleButton>
+                <ToggleButton Classes="Outlined"
+                              Padding="10,4"
+                              IsChecked="{Binding IsDedupFilterVisual, Mode=OneWay}"
+                              Command="{Binding SetDedupTierFilterCommand}"
+                              CommandParameter="2">
+                  <TextBlock Text="🖼️ 視覺相似" FontSize="12" />
+                </ToggleButton>
+                <ToggleButton Classes="Outlined"
+                              Padding="10,4"
+                              IsChecked="{Binding IsDedupFilterTitle, Mode=OneWay}"
+                              Command="{Binding SetDedupTierFilterCommand}"
+                              CommandParameter="3">
+                  <TextBlock Text="📝 標題相似" FontSize="12" />
+                </ToggleButton>
+              </StackPanel>
+
+              <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="6" VerticalAlignment="Center">
+                <Button Classes="Outlined"
+                        Padding="10,4"
+                        IsEnabled="{Binding HasDuplicateGroups}"
+                        Command="{Binding MarkAllNonRecommendedDuplicatesCommand}">
+                  <TextBlock Text="☑ 一鍵勾選非推薦版本" FontSize="12" />
+                </Button>
+                <Button Classes="Basic"
+                        Padding="8,4"
+                        IsEnabled="{Binding HasSelectedDedupRemovals}"
+                        Command="{Binding ClearAllDuplicateSelectionsCommand}">
+                  <TextBlock Text="取消全選" FontSize="12" />
+                </Button>
+              </StackPanel>
+            </Grid>
+
+            <!-- 主結果區：並排重複群組清單 -->
+            <Grid Grid.Row="2">
+              <Border IsVisible="{Binding !HasDuplicateGroups}"
+                      CornerRadius="12"
+                      BorderThickness="1"
+                      BorderBrush="{DynamicResource SukiBorderBrush}"
+                      Padding="24">
+                <StackPanel HorizontalAlignment="Center" VerticalAlignment="Center" Spacing="6">
+                  <TextBlock Text="✨ 目前無待處理的重複作品群組"
+                             FontSize="15"
+                             FontWeight="SemiBold"
+                             HorizontalAlignment="Center" />
+                  <TextBlock Text="點擊上方「開始掃描重複作品」即可依雜湊、封面視覺與標題找出重複本並並排比對。"
+                             FontSize="12"
+                             Opacity="0.72"
+                             HorizontalAlignment="Center" />
+                </StackPanel>
+              </Border>
+
+              <ScrollViewer IsVisible="{Binding HasDuplicateGroups}"
+                            HorizontalScrollBarVisibility="Disabled"
+                            VerticalScrollBarVisibility="Auto">
+                <ItemsControl ItemsSource="{Binding VisibleDuplicateGroups}">
+                  <ItemsControl.ItemTemplate>
+                    <DataTemplate x:DataType="vm:DuplicateGroupItemVm">
+                      <suki:GlassCard CornerRadius="12" Padding="12" Margin="0,0,6,10">
+                        <StackPanel Spacing="10">
+                          <!-- 群組標頭 -->
+                          <Grid ColumnDefinitions="Auto,*,Auto" ColumnSpacing="10">
+                            <Border Grid.Column="0"
+                                    CornerRadius="999"
+                                    Padding="10,3"
+                                    Background="{Binding TierBadgeBackground}"
+                                    VerticalAlignment="Center">
+                              <TextBlock Text="{Binding TierBadgeText}" FontSize="11.5" FontWeight="SemiBold" />
+                            </Border>
+
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="10" VerticalAlignment="Center">
+                              <TextBlock Text="{Binding MatchSummary}" FontSize="13" FontWeight="SemiBold" />
+                              <TextBlock Text="{Binding PotentialReclaimText}" FontSize="12" Opacity="0.75" VerticalAlignment="Center" />
+                            </StackPanel>
+
+                            <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="6">
+                              <Button Classes="Basic" Padding="8,3" Command="{Binding MarkNonRecommendedCommand}">
+                                <TextBlock Text="勾選此組非推薦" FontSize="11.5" />
+                              </Button>
+                              <Button Classes="Basic" Padding="8,3" Command="{Binding ClearSelectionCommand}">
+                                <TextBlock Text="清空此組" FontSize="11.5" />
+                              </Button>
+                            </StackPanel>
+                          </Grid>
+
+                          <!-- 並排比對卡片 -->
+                          <ItemsControl ItemsSource="{Binding Works}">
+                            <ItemsControl.ItemsPanel>
+                              <ItemsPanelTemplate>
+                                <WrapPanel Orientation="Horizontal" />
+                              </ItemsPanelTemplate>
+                            </ItemsControl.ItemsPanel>
+                            <ItemsControl.ItemTemplate>
+                              <DataTemplate x:DataType="vm:DuplicateCandidateItemVm">
+                                <Border Width="372"
+                                        Margin="0,0,10,8"
+                                        Padding="10"
+                                        CornerRadius="10"
+                                        BorderThickness="1"
+                                        BorderBrush="{DynamicResource SukiBorderBrush}"
+                                        Background="{DynamicResource SukiCardBackground}">
+                                  <Grid ColumnDefinitions="92,*" ColumnSpacing="10">
+                                    <!-- 縮圖 -->
+                                    <Border Grid.Column="0"
+                                            Width="92"
+                                            Height="130"
+                                            CornerRadius="6"
+                                            ClipToBounds="True"
+                                            Background="#1A000000">
+                                      <Grid>
+                                        <Image Source="{Binding CoverBitmap}"
+                                               Stretch="UniformToFill"
+                                               IsVisible="{Binding CoverBitmap, Converter={x:Static ObjectConverters.IsNotNull}}" />
+                                        <TextBlock Text="無縮圖"
+                                                   FontSize="11"
+                                                   Opacity="0.6"
+                                                   HorizontalAlignment="Center"
+                                                   VerticalAlignment="Center"
+                                                   IsVisible="{Binding CoverBitmap, Converter={x:Static ObjectConverters.IsNull}}" />
+                                      </Grid>
+                                    </Border>
+
+                                    <!-- 規格資訊與操作 -->
+                                    <Grid Grid.Column="1" RowDefinitions="Auto,Auto,Auto,*,Auto" RowSpacing="4">
+                                      <Border Grid.Row="0"
+                                              IsVisible="{Binding IsRecommendedKeep}"
+                                              Background="#2822C55E"
+                                              BorderBrush="#6622C55E"
+                                              BorderThickness="1"
+                                              CornerRadius="6"
+                                              Padding="7,2"
+                                              HorizontalAlignment="Left">
+                                        <TextBlock Text="{Binding RecommendReason}"
+                                                   FontSize="11"
+                                                   FontWeight="SemiBold"
+                                                   Foreground="#FF16A34A"
+                                                   TextTrimming="CharacterEllipsis" />
+                                      </Border>
+
+                                      <TextBlock Grid.Row="1"
+                                                 Text="{Binding DisplayTitle}"
+                                                 FontSize="12.5"
+                                                 FontWeight="SemiBold"
+                                                 TextTrimming="CharacterEllipsis"
+                                                 ToolTip.Tip="{Binding Path}" />
+
+                                      <StackPanel Grid.Row="2" Spacing="2">
+                                        <TextBlock Text="{Binding SpecsLine}" FontSize="11.5" Opacity="0.86" />
+                                        <TextBlock Text="{Binding MetaBadgesText}" FontSize="11" Opacity="0.72" TextTrimming="CharacterEllipsis" />
+                                        <TextBlock Text="{Binding Path}"
+                                                   FontSize="10.5"
+                                                   Opacity="0.58"
+                                                   TextTrimming="CharacterEllipsis"
+                                                   ToolTip.Tip="{Binding Path}" />
+                                      </StackPanel>
+
+                                      <StackPanel Grid.Row="4" Spacing="5">
+                                        <StackPanel Orientation="Horizontal" Spacing="4">
+                                          <Button Classes="Basic" Padding="6,2" Command="{Binding PreviewCommand}" ToolTip.Tip="快速預覽內頁核對畫質">
+                                            <TextBlock Text="👁 預覽" FontSize="11" />
+                                          </Button>
+                                          <Button Classes="Basic" Padding="6,2" Command="{Binding OpenInReaderCommand}" ToolTip.Tip="以內建閱讀器開啟">
+                                            <TextBlock Text="📖 閱讀" FontSize="11" />
+                                          </Button>
+                                          <Button Classes="Basic" Padding="6,2" Command="{Binding RevealInExplorerCommand}" ToolTip.Tip="在檔案總管中顯示">
+                                            <TextBlock Text="📂 位置" FontSize="11" />
+                                          </Button>
+                                        </StackPanel>
+
+                                        <CheckBox Content="移至資源回收筒"
+                                                  IsChecked="{Binding IsMarkedForRemoval, Mode=TwoWay}"
+                                                  FontSize="11.5" />
+                                      </StackPanel>
+                                    </Grid>
+                                  </Grid>
+                                </Border>
+                              </DataTemplate>
+                            </ItemsControl.ItemTemplate>
+                          </ItemsControl>
+                        </StackPanel>
+                      </suki:GlassCard>
+                    </DataTemplate>
+                  </ItemsControl.ItemTemplate>
+                </ItemsControl>
+              </ScrollViewer>
+            </Grid>
+
+            <!-- 底部安全清理操作列與二次確認條 -->
+            <suki:GlassCard Grid.Row="3" CornerRadius="12" Padding="12">
+              <StackPanel Spacing="8">
+                <Grid ColumnDefinitions="*,Auto" ColumnSpacing="12">
+                  <StackPanel Grid.Column="0" Orientation="Horizontal" Spacing="16" VerticalAlignment="Center">
+                    <CheckBox Content="刪除前將標籤、書籤與閱讀紀錄合併移轉至該組保留本"
+                              IsChecked="{Binding DedupMergeMetadataToKeep, Mode=TwoWay}"
+                              FontSize="12" />
+                    <TextBlock Text="{Binding SelectedDedupSummaryText}"
+                               FontSize="12.5"
+                               FontWeight="SemiBold"
+                               VerticalAlignment="Center" />
+                  </StackPanel>
+
+                  <Button Grid.Column="1"
+                          Classes="Flat"
+                          Padding="14,7"
+                          IsEnabled="{Binding CanRunDedupRemoval}"
+                          Command="{Binding RequestRemoveSelectedDuplicatesCommand}">
+                    <TextBlock Text="🗑️ 移至資源回收筒…" FontSize="12.5" FontWeight="SemiBold" />
+                  </Button>
+                </Grid>
+
+                <!-- 展開式二次確認欄 -->
+                <Border IsVisible="{Binding IsDedupConfirmPending}"
+                        CornerRadius="8"
+                        Padding="10,8"
+                        Background="#22EF4444"
+                        BorderBrush="#88EF4444"
+                        BorderThickness="1">
+                  <Grid ColumnDefinitions="*,Auto" ColumnSpacing="10">
+                    <TextBlock Grid.Column="0"
+                               Text="{Binding DedupConfirmPromptText}"
+                               FontSize="12"
+                               FontWeight="SemiBold"
+                               TextWrapping="Wrap"
+                               VerticalAlignment="Center" />
+                    <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                      <Button Classes="Outlined" Padding="10,5" Command="{Binding CancelRemoveSelectedDuplicatesCommand}">
+                        <TextBlock Text="取消" FontSize="12" />
+                      </Button>
+                      <Button Classes="Flat" Padding="12,5" Command="{Binding ConfirmRemoveSelectedDuplicatesCommand}">
+                        <TextBlock Text="✓ 確認移至資源回收筒" FontSize="12" FontWeight="SemiBold" />
+                      </Button>
+                    </StackPanel>
+                  </Grid>
+                </Border>
+              </StackPanel>
+            </suki:GlassCard>
+          </Grid>
+        </Border>
+      </TabItem>
+
     </TabControl>
   </Grid>
 </UserControl>

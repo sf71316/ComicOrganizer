@@ -651,6 +651,7 @@ public sealed class GalleryPageViewModelTests : IDisposable
 
         // 4. 關鍵字過濾支援定位尚未手動展開或深層子目錄，保留祖先鏈並自動展開；清空後還原原樹
         vm.SidebarFilterText = "LeafComic";
+        await vm.ActiveSidebarFilterTask;
         var filteredRoot = Assert.Single(vm.VisibleFolderTreeRoots);
         Assert.True(filteredRoot.IsExpanded);
         var filteredCat = Assert.Single(filteredRoot.Children);

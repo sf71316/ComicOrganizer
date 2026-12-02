@@ -452,11 +452,23 @@ public sealed partial class GalleryPageViewModel : ViewModelBase, IDisposable
     private readonly Dictionary<GalleryItemVm, CancellationTokenSource> _realizedCoverLoads =
         new(ReferenceEqualityComparer.Instance);
     private int _loadVersion;
+    private int _sidebarFilterVersion;
+    private int _folderTreeIndexGeneration;
     private bool _suppressReload;
     private bool _suppressTreeSelectionNavigation;
     private bool _folderTreeDirty = true;
     private string? _folderTreeRootPath;
+    private FolderTreeIndexSnapshot? _folderTreeIndex;
+    private (string RootPath, int Generation, Task<FolderTreeIndexSnapshot> Task)? _inFlightFolderIndexBuild;
+    private CancellationTokenSource? _sidebarFilterCts;
+    private CancellationTokenSource? _folderTreeIndexCts;
     private volatile bool _disposed;
+
+    internal TimeSpan SidebarFilterDebounceDelay { get; set; } = TimeSpan.FromMilliseconds(160);
+
+    internal Task ActiveSidebarFilterTask { get; private set; } = Task.CompletedTask;
+
+    internal Task ActiveFolderIndexWarmupTask { get; private set; } = Task.CompletedTask;
 
     /// <summary>畫廊主視口滑鼠滾輪單格捲動距離（DIP，預設 200；儲存設定後即時同步）。</summary>
     public double WheelScrollStepDip { get; private set; } = Views.Controls.ScrollWheelStepHelper.DefaultWheelScrollDip;
@@ -830,7 +842,7 @@ public sealed partial class GalleryPageViewModel : ViewModelBase, IDisposable
             return;
         }
 
-        ApplySidebarFilterOnUi();
+        HandleSidebarFilterTextChangedOnUi(useDebounce: true);
     }
 
     partial void OnSelectedFolderTreeNodeChanged(GalleryFolderTreeNodeVm? value)
@@ -1061,6 +1073,7 @@ public sealed partial class GalleryPageViewModel : ViewModelBase, IDisposable
 
         _cachedSnapshot = null;
         _folderTreeDirty = true;
+        InvalidateFolderTreeIndex();
         var task = ReloadSidebarAndItemsAsync();
         InitializationTask = task;
         return task;
@@ -1371,11 +1384,13 @@ public sealed partial class GalleryPageViewModel : ViewModelBase, IDisposable
                         _folderTreeRootPath = rootDir;
                         _folderTreeDirty = false;
                         FolderTreeRoots.ReplaceAll([resolved.RebuiltTreeRoot]);
+                        ScheduleFolderTreeIndexWarmup(rootDir);
                     }
                     else if (string.IsNullOrWhiteSpace(rootDir))
                     {
                         _folderTreeRootPath = string.Empty;
                         _folderTreeDirty = false;
+                        InvalidateFolderTreeIndex();
                         FolderTreeRoots.Clear();
                     }
 
@@ -1398,7 +1413,7 @@ public sealed partial class GalleryPageViewModel : ViewModelBase, IDisposable
                     }
                 }
 
-                ApplySidebarFilterOnUi();
+                HandleSidebarFilterTextChangedOnUi(useDebounce: false);
                 ApplyScopePayloadOnUi(dsl, mode, CurrentFolderPath, SelectedSidebarNode, resolved.Payload);
             }).ConfigureAwait(false);
         }
@@ -1983,45 +1998,244 @@ public sealed partial class GalleryPageViewModel : ViewModelBase, IDisposable
         return set;
     }
 
-    private List<(string Path, string Name)> CollectSubFolders(string? baseDir)
-    {
-        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+    private sealed record FolderTreeIndexSnapshot(
+        string RootPath,
+        Dictionary<string, List<(string Path, string Name)>> ChildrenByParent,
+        IReadOnlySet<string> AuthorFolders);
 
-        if (!string.IsNullOrWhiteSpace(baseDir))
+    private void InvalidateFolderTreeIndex()
+    {
+        lock (_ctsLock)
         {
-            foreach (var child in _store.ListChildren(baseDir))
+            _folderTreeIndexGeneration++;
+            _folderTreeIndex = null;
+            _inFlightFolderIndexBuild = null;
+            _folderTreeIndexCts?.Cancel();
+            _folderTreeIndexCts?.Dispose();
+            _folderTreeIndexCts = null;
+        }
+    }
+
+    private void ScheduleFolderTreeIndexWarmup(string rootDir)
+    {
+        if (_disposed || string.IsNullOrWhiteSpace(rootDir))
+        {
+            return;
+        }
+
+        ActiveFolderIndexWarmupTask = Task.Run(async () =>
+        {
+            try
             {
-                if (child.IsFolder && IsDirectChildPath(baseDir, child.Path))
+                await GetOrBuildFolderTreeIndexAsync(rootDir, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        });
+    }
+
+    private Task<FolderTreeIndexSnapshot> GetOrBuildFolderTreeIndexAsync(string rootDir, CancellationToken ct)
+    {
+        string normalizedRoot = NormalizePathOrEmpty(rootDir);
+        Task<FolderTreeIndexSnapshot> buildTask;
+
+        lock (_ctsLock)
+        {
+            if (_folderTreeIndex != null && PathsEqual(_folderTreeIndex.RootPath, normalizedRoot))
+            {
+                return Task.FromResult(_folderTreeIndex);
+            }
+
+            int gen = _folderTreeIndexGeneration;
+            if (_inFlightFolderIndexBuild is { } existing
+                && existing.Generation == gen
+                && PathsEqual(existing.RootPath, normalizedRoot)
+                && !existing.Task.IsCanceled
+                && !existing.Task.IsFaulted)
+            {
+                buildTask = existing.Task;
+            }
+            else
+            {
+                _folderTreeIndexCts?.Cancel();
+                _folderTreeIndexCts?.Dispose();
+                _folderTreeIndexCts = new CancellationTokenSource();
+                var warmupToken = _folderTreeIndexCts.Token;
+
+                buildTask = Task.Run(() =>
                 {
-                    map[child.Path] = child.Name;
+                    var snapshot = BuildFolderTreeIndexOnBackground(normalizedRoot, warmupToken);
+                    lock (_ctsLock)
+                    {
+                        if (!_disposed && _folderTreeIndexGeneration == gen && !warmupToken.IsCancellationRequested)
+                        {
+                            _folderTreeIndex = snapshot;
+                        }
+                        if (_inFlightFolderIndexBuild?.Generation == gen)
+                        {
+                            _inFlightFolderIndexBuild = null;
+                        }
+                    }
+                    return snapshot;
+                }, warmupToken);
+
+                _inFlightFolderIndexBuild = (normalizedRoot, gen, buildTask);
+            }
+        }
+
+        return ct.CanBeCanceled ? buildTask.WaitAsync(ct) : buildTask;
+    }
+
+    private FolderTreeIndexSnapshot BuildFolderTreeIndexOnBackground(string normalizedRoot, CancellationToken ct)
+    {
+        var mapByParent = new Dictionary<string, Dictionary<string, string>>(StringComparer.OrdinalIgnoreCase);
+
+        void AddEntry(string parentNorm, string childPath, string childName)
+        {
+            string childNorm = NormalizePathOrEmpty(childPath);
+            if (string.IsNullOrEmpty(parentNorm) || string.IsNullOrEmpty(childNorm) || PathsEqual(parentNorm, childNorm))
+            {
+                return;
+            }
+
+            if (!mapByParent.TryGetValue(parentNorm, out var bucket))
+            {
+                bucket = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+                mapByParent[parentNorm] = bucket;
+            }
+            bucket.TryAdd(childNorm, childName);
+        }
+
+        if (!string.IsNullOrWhiteSpace(normalizedRoot))
+        {
+            // 單次 SQLite 查詢取得整個根目錄底下的已知資料夾，避免每個節點重複執行 LIKE 子樹掃描
+            foreach (var child in _store.ListChildren(normalizedRoot))
+            {
+                ct.ThrowIfCancellationRequested();
+                if (!child.IsFolder)
+                {
+                    continue;
+                }
+
+                string childNorm = NormalizePathOrEmpty(child.Path);
+                string? parentNorm = NormalizePathOrEmpty(System.IO.Path.GetDirectoryName(childNorm));
+                if (!string.IsNullOrEmpty(parentNorm)
+                    && (PathsEqual(parentNorm, normalizedRoot)
+                        || parentNorm.StartsWith(normalizedRoot + System.IO.Path.DirectorySeparatorChar, StringComparison.OrdinalIgnoreCase)))
+                {
+                    AddEntry(parentNorm, childNorm, child.Name);
                 }
             }
 
-            if (Directory.Exists(baseDir))
+            if (Directory.Exists(normalizedRoot))
             {
-                try
+                var queue = new Queue<(string Path, int Depth)>();
+                var visited = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+                queue.Enqueue((normalizedRoot, 0));
+                visited.Add(normalizedRoot);
+
+                // 單次 BFS 走訪磁碟目錄（深度上限 9，讓 depth 8 節點仍能判斷是否有子資料夾）
+                while (queue.Count > 0)
                 {
-                    foreach (var d in new DirectoryInfo(baseDir).EnumerateDirectories())
+                    ct.ThrowIfCancellationRequested();
+                    var (currentPath, depth) = queue.Dequeue();
+                    if (depth >= 9)
                     {
-                        map.TryAdd(d.FullName, d.Name);
+                        continue;
+                    }
+
+                    try
+                    {
+                        foreach (var dir in new DirectoryInfo(currentPath).EnumerateDirectories())
+                        {
+                            ct.ThrowIfCancellationRequested();
+                            string childNorm = NormalizePathOrEmpty(dir.FullName);
+                            AddEntry(currentPath, childNorm, dir.Name);
+                            if (depth + 1 < 9 && visited.Add(childNorm))
+                            {
+                                queue.Enqueue((childNorm, depth + 1));
+                            }
+                        }
+                    }
+                    catch (OperationCanceledException)
+                    {
+                        throw;
+                    }
+                    catch
+                    {
                     }
                 }
-                catch
+            }
+        }
+
+        var childrenByParent = new Dictionary<string, List<(string Path, string Name)>>(mapByParent.Count, StringComparer.OrdinalIgnoreCase);
+        foreach (var kv in mapByParent)
+        {
+            var sorted = kv.Value
+                .Select(entry => (Path: entry.Key, Name: entry.Value))
+                .OrderBy(entry => entry.Name, NaturalStringComparer.Instance)
+                .ToList();
+            childrenByParent[kv.Key] = sorted;
+        }
+
+        var authorFolders = BuildAuthorFolderSet(GetOrLoadSnapshot());
+        return new FolderTreeIndexSnapshot(normalizedRoot, childrenByParent, authorFolders);
+    }
+
+    private List<(string Path, string Name)> CollectSubFolders(string? baseDir)
+    {
+        if (string.IsNullOrWhiteSpace(baseDir))
+        {
+            return new List<(string Path, string Name)>();
+        }
+
+        string normalized = NormalizePathOrEmpty(baseDir);
+        var cachedIndex = _folderTreeIndex;
+        if (cachedIndex != null && cachedIndex.ChildrenByParent.TryGetValue(normalized, out var cachedChildren))
+        {
+            return new List<(string Path, string Name)>(cachedChildren);
+        }
+
+        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+
+        foreach (var child in _store.ListChildren(baseDir))
+        {
+            if (child.IsFolder && IsDirectChildPath(baseDir, child.Path))
+            {
+                map[child.Path] = child.Name;
+            }
+        }
+
+        if (Directory.Exists(baseDir))
+        {
+            try
+            {
+                foreach (var d in new DirectoryInfo(baseDir).EnumerateDirectories())
                 {
+                    map.TryAdd(d.FullName, d.Name);
                 }
+            }
+            catch
+            {
             }
         }
 
         return map.Select(kv => (kv.Key, kv.Value)).ToList();
     }
 
-    private void ApplySidebarFilterOnUi()
+    private void HandleSidebarFilterTextChangedOnUi(bool useDebounce)
     {
-        var kw = SidebarFilterText?.Trim();
+        var kw = SidebarFilterText?.Trim() ?? string.Empty;
         if (string.IsNullOrEmpty(kw))
         {
+            CancelPendingSidebarFilter();
             SidebarNodes.SyncTo(_allSidebarNodes);
-            ApplyFolderTreeFilterOnUi(string.Empty);
+            ApplyEmptyFolderTreeFilterOnUi();
+            ActiveSidebarFilterTask = Task.CompletedTask;
             return;
         }
 
@@ -2030,10 +2244,30 @@ public sealed partial class GalleryPageViewModel : ViewModelBase, IDisposable
                         || n.SubText.Contains(kw, StringComparison.OrdinalIgnoreCase))
             .ToList();
         SidebarNodes.SyncTo(filtered);
-        ApplyFolderTreeFilterOnUi(kw);
+
+        if (FolderTreeRoots.Count == 0 || string.IsNullOrWhiteSpace(RootDirectory))
+        {
+            CancelPendingSidebarFilter();
+            VisibleFolderTreeRoots.Clear();
+            ActiveSidebarFilterTask = Task.CompletedTask;
+            return;
+        }
+
+        ScheduleFolderTreeFilterAsync(kw, useDebounce);
     }
 
-    private void ApplyFolderTreeFilterOnUi(string keyword)
+    private void CancelPendingSidebarFilter()
+    {
+        lock (_ctsLock)
+        {
+            Interlocked.Increment(ref _sidebarFilterVersion);
+            _sidebarFilterCts?.Cancel();
+            _sidebarFilterCts?.Dispose();
+            _sidebarFilterCts = null;
+        }
+    }
+
+    private void ApplyEmptyFolderTreeFilterOnUi()
     {
         if (FolderTreeRoots.Count == 0 || string.IsNullOrWhiteSpace(RootDirectory))
         {
@@ -2041,57 +2275,113 @@ public sealed partial class GalleryPageViewModel : ViewModelBase, IDisposable
             return;
         }
 
-        if (string.IsNullOrEmpty(keyword))
-        {
-            VisibleFolderTreeRoots.SyncTo(FolderTreeRoots);
-            SyncSelectedTreeNodeReference(VisibleFolderTreeRoots, CurrentFolderPath);
-            return;
-        }
-
-        var authorFolderSet = BuildAuthorFolderSet(GetOrLoadSnapshot());
-        var filteredRoot = BuildFilteredFolderTreeNode(
-            RootDirectory,
-            name: "漫畫庫根目錄",
-            isRoot: true,
-            keyword,
-            authorFolderSet,
-            depth: 0);
-
-        if (filteredRoot == null)
-        {
-            VisibleFolderTreeRoots.Clear();
-            return;
-        }
-
-        VisibleFolderTreeRoots.ReplaceAll([filteredRoot]);
+        VisibleFolderTreeRoots.SyncTo(FolderTreeRoots);
         SyncSelectedTreeNodeReference(VisibleFolderTreeRoots, CurrentFolderPath);
     }
 
-    private GalleryFolderTreeNodeVm? BuildFilteredFolderTreeNode(
+    private void ScheduleFolderTreeFilterAsync(string keyword, bool useDebounce)
+    {
+        CancellationTokenSource filterCts;
+        int version;
+        string rootDir = RootDirectory;
+
+        lock (_ctsLock)
+        {
+            _sidebarFilterCts?.Cancel();
+            _sidebarFilterCts?.Dispose();
+            _sidebarFilterCts = new CancellationTokenSource();
+            filterCts = _sidebarFilterCts;
+            version = Interlocked.Increment(ref _sidebarFilterVersion);
+        }
+
+        var ct = filterCts.Token;
+        var debounceDelay = useDebounce ? SidebarFilterDebounceDelay : TimeSpan.Zero;
+
+        ActiveSidebarFilterTask = Task.Run(async () =>
+        {
+            try
+            {
+                if (debounceDelay > TimeSpan.Zero)
+                {
+                    await Task.Delay(debounceDelay, ct).ConfigureAwait(false);
+                }
+
+                ct.ThrowIfCancellationRequested();
+                if (_disposed || version != Volatile.Read(ref _sidebarFilterVersion))
+                {
+                    return;
+                }
+
+                var index = await GetOrBuildFolderTreeIndexAsync(rootDir, ct).ConfigureAwait(false);
+                ct.ThrowIfCancellationRequested();
+
+                var filteredRoot = BuildFilteredFolderTreeNodeFromIndex(
+                    index,
+                    index.RootPath,
+                    name: "漫畫庫根目錄",
+                    isRoot: true,
+                    keyword,
+                    depth: 0,
+                    ct);
+                ct.ThrowIfCancellationRequested();
+
+                await _runOnUiAsync(() =>
+                {
+                    if (_disposed || ct.IsCancellationRequested || version != Volatile.Read(ref _sidebarFilterVersion))
+                    {
+                        return;
+                    }
+
+                    if (filteredRoot == null)
+                    {
+                        VisibleFolderTreeRoots.Clear();
+                        return;
+                    }
+
+                    VisibleFolderTreeRoots.ReplaceAll([filteredRoot]);
+                    SyncSelectedTreeNodeReference(VisibleFolderTreeRoots, CurrentFolderPath);
+                }).ConfigureAwait(false);
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            catch (ObjectDisposedException)
+            {
+            }
+        }, ct);
+    }
+
+    private GalleryFolderTreeNodeVm? BuildFilteredFolderTreeNodeFromIndex(
+        FolderTreeIndexSnapshot index,
         string folderPath,
         string name,
         bool isRoot,
         string keyword,
-        IReadOnlySet<string> authorFolderSet,
-        int depth)
+        int depth,
+        CancellationToken ct)
     {
-        bool isAuthorDir = !isRoot && authorFolderSet.Contains(NormalizePathOrEmpty(folderPath));
-        string subText = isRoot ? GetFolderDisplayName(folderPath) : (isAuthorDir ? "作者" : string.Empty);
+        ct.ThrowIfCancellationRequested();
+        string normalizedPath = NormalizePathOrEmpty(folderPath);
+        bool isAuthorDir = !isRoot && index.AuthorFolders.Contains(normalizedPath);
+        string subText = isRoot ? GetFolderDisplayName(normalizedPath) : (isAuthorDir ? "作者" : string.Empty);
         bool selfMatches = name.Contains(keyword, StringComparison.OrdinalIgnoreCase)
                            || (!string.IsNullOrEmpty(subText) && subText.Contains(keyword, StringComparison.OrdinalIgnoreCase));
 
         var matchedChildren = new List<GalleryFolderTreeNodeVm>();
-        if (depth < 8)
+        bool hasKnownChildren = index.ChildrenByParent.TryGetValue(normalizedPath, out var directChildren) && directChildren.Count > 0;
+        if (depth < 8 && hasKnownChildren && directChildren != null)
         {
-            foreach (var sub in CollectSubFolders(folderPath).OrderBy(d => d.Name, NaturalStringComparer.Instance))
+            foreach (var sub in directChildren)
             {
-                var childNode = BuildFilteredFolderTreeNode(
+                ct.ThrowIfCancellationRequested();
+                var childNode = BuildFilteredFolderTreeNodeFromIndex(
+                    index,
                     sub.Path,
                     sub.Name,
                     isRoot: false,
                     keyword,
-                    authorFolderSet,
-                    depth + 1);
+                    depth + 1,
+                    ct);
                 if (childNode != null)
                 {
                     matchedChildren.Add(childNode);
@@ -2105,7 +2395,7 @@ public sealed partial class GalleryPageViewModel : ViewModelBase, IDisposable
         }
 
         var node = new GalleryFolderTreeNodeVm(
-            fullPath: NormalizePathOrEmpty(folderPath),
+            fullPath: normalizedPath,
             name: name,
             isRoot: isRoot,
             isAuthorFolder: isAuthorDir,
@@ -2120,7 +2410,7 @@ public sealed partial class GalleryPageViewModel : ViewModelBase, IDisposable
         }
         else
         {
-            node.SetPlaceholderIfExpandable(HasExpandableSubFolders(folderPath));
+            node.SetPlaceholderIfExpandable(hasKnownChildren);
         }
 
         return node;
@@ -2193,6 +2483,13 @@ public sealed partial class GalleryPageViewModel : ViewModelBase, IDisposable
         if (string.IsNullOrWhiteSpace(folderPath))
         {
             return false;
+        }
+
+        string normalized = NormalizePathOrEmpty(folderPath);
+        var cachedIndex = _folderTreeIndex;
+        if (cachedIndex != null && cachedIndex.ChildrenByParent.TryGetValue(normalized, out var cachedChildren))
+        {
+            return cachedChildren.Count > 0;
         }
 
         foreach (var child in _store.ListChildren(folderPath))
@@ -2997,6 +3294,14 @@ public sealed partial class GalleryPageViewModel : ViewModelBase, IDisposable
             _coverCts?.Cancel();
             _coverCts?.Dispose();
             _coverCts = null;
+
+            _sidebarFilterCts?.Cancel();
+            _sidebarFilterCts?.Dispose();
+            _sidebarFilterCts = null;
+
+            _folderTreeIndexCts?.Cancel();
+            _folderTreeIndexCts?.Dispose();
+            _folderTreeIndexCts = null;
         }
 
         foreach (var cts in _realizedCoverLoads.Values)

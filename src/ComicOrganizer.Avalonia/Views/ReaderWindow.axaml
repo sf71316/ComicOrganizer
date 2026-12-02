@@ -7,10 +7,10 @@
                  x:DataType="vm:ReaderViewModel"
                  Title="{Binding WorkTitle}"
                  Icon="avares://ComicOrganizer.Avalonia/Assets/app.ico"
-                 Width="1360"
-                 Height="880"
-                 MinWidth="960"
-                 MinHeight="620"
+                 Width="760"
+                 Height="920"
+                 MinWidth="540"
+                 MinHeight="560"
                  WindowStartupLocation="CenterScreen"
                  IsTitleBarVisible="True"
                  TitleBarVisibilityOnFullScreen="Hidden"
@@ -165,7 +165,7 @@
   </suki:SukiWindow.LogoContent>
 
   <suki:SukiWindow.RightWindowTitleBarControls>
-    <StackPanel Orientation="Horizontal" Spacing="8" VerticalAlignment="Center" Margin="0,0,6,0">
+    <StackPanel Orientation="Horizontal" Spacing="6" VerticalAlignment="Center" Margin="0,0,6,0">
       <Border CornerRadius="8"
               Padding="8,3"
               Background="#18F59E0B"
@@ -175,6 +175,43 @@
               ToolTip.Tip="共用 WinForms 開發庫為唯讀模式：本機瀏覽頁碼與書籤變更僅保留於此次工作階段記憶體，絕不會寫回 D:\ComicOrganizer\cache.db。">
         <TextBlock Text="🔒 共用庫唯讀" FontSize="11.5" FontWeight="SemiBold" Foreground="#F59E0B" />
       </Border>
+
+      <!-- 作者資訊膠囊（點擊複製作者名稱）＋ 導回主程式作者畫廊按鈕 -->
+      <StackPanel Orientation="Horizontal"
+                  Spacing="4"
+                  VerticalAlignment="Center"
+                  IsVisible="{Binding HasAuthorInfo}">
+        <Button Classes="Basic"
+                Padding="8,3"
+                CornerRadius="8"
+                Background="{DynamicResource SukiPrimaryColor10}"
+                BorderBrush="{DynamicResource SukiPrimaryColor25}"
+                BorderThickness="1"
+                Command="{Binding CopyAuthorNameCommand}"
+                ToolTip.Tip="{Binding AuthorInfoTooltip}">
+          <StackPanel Orientation="Horizontal" Spacing="5" VerticalAlignment="Center">
+            <TextBlock Text="👤" FontSize="11" VerticalAlignment="Center" />
+            <TextBlock Text="{Binding AuthorDisplayName}"
+                       FontSize="11.5"
+                       FontWeight="SemiBold"
+                       MaxWidth="180"
+                       TextTrimming="CharacterEllipsis"
+                       VerticalAlignment="Center" />
+            <TextBlock Text="📋" FontSize="10.5" Opacity="0.72" VerticalAlignment="Center" />
+          </StackPanel>
+        </Button>
+
+        <Button Classes="Basic"
+                Padding="7,3"
+                CornerRadius="8"
+                BorderBrush="{DynamicResource SukiBorderBrush}"
+                BorderThickness="1"
+                Command="{Binding OpenAuthorInGalleryCommand}"
+                ToolTip.Tip="{Binding OpenAuthorGalleryTooltip}">
+          <TextBlock Text="🖼 畫廊" FontSize="11.5" FontWeight="SemiBold" />
+        </Button>
+      </StackPanel>
+
       <TextBlock Text="{Binding WorkSubtitle}"
                  FontSize="12"
                  Opacity="0.72"
@@ -213,6 +250,27 @@
               <TextBlock Text="{Binding PageCounterText}" FontSize="12" FontWeight="SemiBold" />
             </StackPanel>
           </Button>
+
+          <StackPanel Orientation="Horizontal"
+                      Spacing="2"
+                      VerticalAlignment="Center"
+                      IsVisible="{Binding HasSiblingWorks}">
+            <Border Width="1" Height="16" Margin="2,0" Background="{DynamicResource ReaderHudBorder}" />
+            <Button Classes="Basic hud-btn"
+                    Padding="6,3"
+                    IsEnabled="{Binding HasPreviousSibling}"
+                    Command="{Binding OpenPreviousSiblingCommand}"
+                    ToolTip.Tip="{Binding PreviousSiblingTooltip}">
+              <TextBlock Text="‹ 上本" FontSize="11.5" />
+            </Button>
+            <Button Classes="Basic hud-btn"
+                    Padding="6,3"
+                    IsEnabled="{Binding HasNextSibling}"
+                    Command="{Binding OpenNextSiblingCommand}"
+                    ToolTip.Tip="{Binding NextSiblingTooltip}">
+              <TextBlock Text="下本 ›" FontSize="11.5" />
+            </Button>
+          </StackPanel>
         </StackPanel>
 
         <!-- 中段：閱讀模式 + 翻頁方向/韓漫無縫 + 縮放比例調整（外包 ScrollViewer 防止窄視窗溢出重疊） -->
@@ -267,6 +325,16 @@
                           Data="M2,4 L4,4 L4,20 L2,20 Z M14.5,6.5 L21,12 L14.5,17.5 L14.5,13.8 L6,13.8 L6,10.2 L14.5,10.2 Z" />
               </Panel>
             </Button>
+
+            <!-- 雙頁模式：封面獨立顯示偏移開關 -->
+            <ToggleButton Classes="hud-btn hud-icon-btn"
+                          IsChecked="{Binding IsDualPageCoverStandalone, Mode=OneWay}"
+                          IsVisible="{Binding ShowDualPageCoverToggle}"
+                          Command="{Binding ToggleDualPageCoverStandaloneCommand}"
+                          ToolTip.Tip="{Binding DualPageCoverTooltip}">
+              <PathIcon Classes="hud-svg"
+                        Data="M3,4 L8,4 L8,20 L3,20 Z M5,6 L5,18 L6.2,18 L6.2,6 Z M11,4 L21,4 L21,20 L11,20 Z M13,6 L13,18 L15.5,18 L15.5,6 Z M16.8,6 L16.8,18 L19,18 L19,6 Z" />
+            </ToggleButton>
 
             <!-- 連續長條時：標準頁距 / 韓漫無縫切換 -->
             <ToggleButton Classes="hud-btn hud-icon-btn"
@@ -395,6 +463,25 @@
                   ToolTip.Tip="顯示頂部工具列 (快速鍵 H)">
             <TextBlock Text="顯示工具列 (H)" FontSize="11.5" FontWeight="SemiBold" />
           </Button>
+
+          <!-- 末頁／首頁跨本兩段確認浮動提示膠囊 -->
+          <Border HorizontalAlignment="Center"
+                  VerticalAlignment="Bottom"
+                  Margin="16,0,16,22"
+                  Padding="16,8"
+                  CornerRadius="999"
+                  Background="#E6111827"
+                  BorderBrush="#8860A5FA"
+                  BorderThickness="1"
+                  IsHitTestVisible="False"
+                  IsVisible="{Binding HasBoundaryHint}">
+            <TextBlock Text="{Binding BoundaryHintText}"
+                       Foreground="#FFF8FAFC"
+                       FontSize="12.5"
+                       FontWeight="SemiBold"
+                       TextTrimming="CharacterEllipsis"
+                       MaxWidth="520" />
+          </Border>
         </Grid>
       </Border>
 

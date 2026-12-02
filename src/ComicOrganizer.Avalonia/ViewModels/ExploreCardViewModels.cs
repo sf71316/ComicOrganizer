@@ -1036,7 +1036,9 @@ public sealed partial class ExploreWorkCardVm : ExploreCardVmBase
     private bool _isInBasket;
 
     public string BasketButtonText => IsInBasket ? "✓ 已入籃" : "📌 挑書";
-    public string BasketMenuHeader => IsInBasket ? "✓ 移出待挑書籃" : "📌 加入待挑書籃";
+    public string BasketMenuHeader => IsInBasket
+        ? Services.UiLocalization.T("✓ 移出待挑書籃", "✓ Remove from Basket")
+        : Services.UiLocalization.T("📌 加入待挑書籃", "📌 Add to Basket");
 
     public override string CountBadgeText => HasPageCount ? $"{PageCountText} · {ReadStatusLabel}" : ReadStatusLabel;
 

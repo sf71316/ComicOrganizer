@@ -18,6 +18,7 @@ public partial class GalleryCardControl : GalleryItemControlBase
     {
         InitializeComponent();
         IsolateInnerDataContext(RootCard);
+        WireContextMenuLocalization(RootCard);
     }
 
     protected override void OnAttachedToVisualTreeCore()
@@ -74,11 +75,7 @@ public partial class GalleryCardControl : GalleryItemControlBase
         bool inBasket = item.CanPreviewAndBasket && item.IsInBasket;
         SetVisibleIfChanged(BasketCornerBadge, inBasket);
         SetTextIfChanged(BasketButtonText, inBasket ? "✓ 已入籃" : "📌 挑書");
-        var header = inBasket ? "✓ 移出待挑書籃" : "📌 加入待挑書籃";
-        if (!string.Equals(BasketMenuItem.Header as string, header, StringComparison.Ordinal))
-        {
-            BasketMenuItem.Header = header;
-        }
+        UpdateBasketMenuHeader(BasketMenuItem, inBasket);
     }
 
     protected override void ApplySelectionState(GalleryItemVm item)

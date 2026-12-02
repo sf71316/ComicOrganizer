@@ -100,18 +100,22 @@ public sealed partial class MainWindowViewModel : ViewModelBase, IDisposable
         VisualSearchPage.OpenFolderInGalleryRequested += OnVisualSearchOpenFolderInGalleryRequested;
         VisualSearchPage.OpenInGalleryRequested += OnOpenInGalleryRequested;
         AutoArchivePage = new AutoArchivePageViewModel(dataContext, deferConfigLoad: deferStartupLoads);
-        DataManagementPage = new DataManagementPageViewModel(dataContext, _coverService, autoLoad: false);
+        DataManagementPage = new DataManagementPageViewModel(dataContext, _coverService, autoLoad: false, workBasket: WorkBasket);
         DataManagementPage.OpenInGalleryRequested += OnOpenInGalleryRequested;
         SettingsPage = new SettingsPageViewModel(dataContext, deferHeavyInit: deferStartupLoads);
         SettingsPage.OpenVisualSearchRequested += OnSettingsOpenVisualSearchRequested;
 
         _dataContext.ThemeChanged += OnDataContextThemeChanged;
         _dataContext.SettingsChanged += OnDataContextSettingsChanged;
+        _dataContext.OpenGalleryDslRequested += OnExternalOpenGalleryDslRequested;
     }
 
     public ISukiToastManager ToastManager => _dataContext.ToastManager;
 
     public event Action<ViewModelBase>? NavigateToPageRequested;
+
+    /// <summary>請求將主程式視窗從最小化還原並帶到前景（不關閉既有獨立閱讀器視窗）。</summary>
+    public event Action? ActivateMainWindowRequested;
 
     public IReadOnlyList<AccentThemeChoice> AccentOptions { get; }
 
@@ -206,6 +210,17 @@ public sealed partial class MainWindowViewModel : ViewModelBase, IDisposable
 
         _ = GalleryPage.ApplyExternalDslQueryAsync(dsl);
         NavigateToPageRequested?.Invoke(GalleryPage);
+    }
+
+    private void OnExternalOpenGalleryDslRequested(string dsl)
+    {
+        if (_disposed || string.IsNullOrWhiteSpace(dsl))
+        {
+            return;
+        }
+
+        OnOpenInGalleryRequested(dsl);
+        ActivateMainWindowRequested?.Invoke();
     }
 
     private void OnVisualSearchOpenFolderInGalleryRequested(string folderPath, string? workPath)
@@ -360,6 +375,7 @@ public sealed partial class MainWindowViewModel : ViewModelBase, IDisposable
         _disposed = true;
         _dataContext.ThemeChanged -= OnDataContextThemeChanged;
         _dataContext.SettingsChanged -= OnDataContextSettingsChanged;
+        _dataContext.OpenGalleryDslRequested -= OnExternalOpenGalleryDslRequested;
         ExplorePage.PropertyChanged -= OnExplorePagePropertyChanged;
         ExplorePage.OpenInGalleryRequested -= OnOpenInGalleryRequested;
         ExplorePage.Dispose();

@@ -3,27 +3,49 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Input;
+using Avalonia.Input.Platform;
 using Avalonia.Interactivity;
 using Avalonia.LogicalTree;
+using Avalonia.Platform;
+using Avalonia.Threading;
 using Avalonia.VisualTree;
+using ComicOrganizer.App.UI;
 using ComicOrganizer.Avalonia.ViewModels;
 using SukiUI.Controls;
 
 namespace ComicOrganizer.Avalonia.Views;
+
+public readonly record struct ReaderWindowInitialBounds(
+    int Width,
+    int Height,
+    WindowState InitialState);
 
 /// <summary>
 /// 獨立漫畫閱讀視窗：自動繼承 <see cref="Services.AppDataContext"/> 主題，整合 GPU/Skia 閱讀畫布與可收合右側功能欄。
 /// </summary>
 public partial class ReaderWindow : SukiWindow
 {
+    private const double PortraitMinWidth = 540;
+    private const double PortraitMinHeight = 560;
+
     private ReaderViewModel? _vm;
     private WindowState _preFullscreenState = WindowState.Normal;
     private bool _isSyncingFullscreen;
+    private bool _isApplyingInitialWindowBounds;
+    private bool _isSwitchingSiblingWork;
+    private bool _initialSizingCompleted;
+    private bool _userModifiedWindowBounds;
+    private (int Width, int Height)? _cachedInitialPageDimensions;
+    private int _appliedInitialWidth;
+    private int _appliedInitialHeight;
+    private int _lastNormalWidth;
+    private int _lastNormalHeight;
 
     public ReaderWindow()
     {
         InitializeComponent();
         DataContextChanged += OnDataContextChanged;
+        Opened += OnWindowOpened;
         PropertyChanged += OnWindowPropertyChanged;
         Closed += OnWindowClosed;
         Deactivated += OnWindowDeactivated;
@@ -52,6 +74,8 @@ public partial class ReaderWindow : SukiWindow
         vm.ZoomModeResetRequested += OnZoomModeResetRequested;
         vm.ZoomStepRequested += OnZoomStepRequested;
         vm.FullscreenChanged += OnFullscreenChanged;
+        vm.SwitchWorkRequested += OnSwitchWorkRequested;
+        vm.CopyAuthorNameRequested += OnCopyAuthorNameRequested;
         vm.PropertyChanged += OnVmPropertyChanged;
 
         Viewport.CurrentPageChanged += OnViewportPageChanged;
@@ -60,12 +84,22 @@ public partial class ReaderWindow : SukiWindow
         Viewport.TranslationToggledRequested += OnViewportToggleTranslation;
         Viewport.CompareOriginalToggledRequested += OnViewportToggleCompareOriginal;
         Viewport.ForceRetranslateCurrentPageRequested += OnViewportForceRetranslate;
+        Viewport.DualPageCoverStandaloneToggledRequested += OnViewportToggleDualPageCoverStandalone;
+        Viewport.BoundaryTurnAttempted += OnViewportBoundaryTurnAttempted;
+        Viewport.PreviousWorkRequested += OnViewportPreviousWorkRequested;
+        Viewport.NextWorkRequested += OnViewportNextWorkRequested;
+        Viewport.CopyAuthorNameRequested += OnViewportCopyAuthorNameRequested;
+        Viewport.OpenAuthorInGalleryRequested += OnViewportOpenAuthorInGalleryRequested;
         Viewport.CustomEnhancementDialogRequested += OnViewportCustomEnhancementRequested;
         Viewport.StatusNotificationRequested += OnViewportStatusNotification;
 
         Viewport.Pipeline = vm.Pipeline;
         Viewport.ViewMode = vm.ViewMode;
         Viewport.IsRightToLeft = vm.IsRightToLeft;
+        Viewport.IsDualPageCoverStandalone = vm.IsDualPageCoverStandalone;
+        Viewport.HasPreviousWork = vm.HasPreviousSibling;
+        Viewport.HasNextWork = vm.HasNextSibling;
+        Viewport.AuthorDisplayName = vm.AuthorDisplayName;
         Viewport.ContinuousGapPx = vm.ContinuousGapPx;
         Viewport.IsTranslationEnabled = vm.IsTranslationEnabled;
         Viewport.IsComparingOriginal = vm.IsComparingOriginal;
@@ -76,6 +110,176 @@ public partial class ReaderWindow : SukiWindow
         }
         Viewport.ResetAutoZoom(vm.ZoomMode);
         Viewport.GoToPage(vm.CurrentPageIndex);
+
+        if (!_isSwitchingSiblingWork)
+        {
+            _cachedInitialPageDimensions = vm.ProbeInitialPageDimensions();
+            ApplyInitialWindowSizing(fromOpened: false);
+        }
+    }
+
+    private void OnWindowOpened(object? sender, EventArgs e)
+    {
+        ApplyInitialWindowSizing(fromOpened: true);
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (_vm != null)
+            {
+                _initialSizingCompleted = true;
+            }
+        }, DispatcherPriority.Loaded);
+    }
+
+    private void ApplyInitialWindowSizing(bool fromOpened)
+    {
+        if (_vm == null)
+        {
+            return;
+        }
+
+        _isApplyingInitialWindowBounds = true;
+        try
+        {
+            var prefs = _vm.DataContext.Preferences;
+            var screen = Screens?.ScreenFromWindow(this) ?? Screens?.Primary;
+            double scaling = screen?.Scaling > 0 ? screen.Scaling : 1.0;
+            double workW = screen != null ? screen.WorkingArea.Width / scaling : 1920;
+            double workH = screen != null ? screen.WorkingArea.Height / scaling : 1040;
+
+            var bounds = ComputeInitialWindowBounds(
+                _cachedInitialPageDimensions?.Width,
+                _cachedInitialPageDimensions?.Height,
+                _vm.ViewMode,
+                prefs.ReaderWindowWidth,
+                prefs.ReaderWindowHeight,
+                prefs.ReaderWindowMaximized,
+                workW,
+                workH,
+                minWidth: Math.Max(PortraitMinWidth, double.IsNaN(MinWidth) ? 0 : MinWidth),
+                minHeight: Math.Max(PortraitMinHeight, double.IsNaN(MinHeight) ? 0 : MinHeight));
+
+            _appliedInitialWidth = bounds.Width;
+            _appliedInitialHeight = bounds.Height;
+            _lastNormalWidth = bounds.Width;
+            _lastNormalHeight = bounds.Height;
+            Width = bounds.Width;
+            Height = bounds.Height;
+
+            if (fromOpened)
+            {
+                if (bounds.InitialState == WindowState.Maximized && !_vm.IsFullscreen)
+                {
+                    WindowState = WindowState.Maximized;
+                }
+                else if (screen != null && WindowState == WindowState.Normal)
+                {
+                    CenterWindowWithinWorkingArea(screen, bounds.Width, bounds.Height, scaling);
+                }
+            }
+
+            _userModifiedWindowBounds = false;
+        }
+        finally
+        {
+            _isApplyingInitialWindowBounds = false;
+        }
+    }
+
+    private void CenterWindowWithinWorkingArea(Screen screen, int widthDip, int heightDip, double scaling)
+    {
+        var workArea = screen.WorkingArea;
+        int physW = (int)Math.Round(widthDip * scaling);
+        int physH = (int)Math.Round(heightDip * scaling);
+        int x = workArea.X + Math.Max(0, (workArea.Width - physW) / 2);
+        int y = workArea.Y + Math.Max(0, (workArea.Height - physH) / 2);
+        Position = new PixelPoint(x, y);
+    }
+
+    internal static ReaderWindowInitialBounds ComputeInitialWindowBounds(
+        int? imageWidth,
+        int? imageHeight,
+        ReaderViewMode viewMode,
+        int? savedWidth,
+        int? savedHeight,
+        bool savedMaximized,
+        double workAreaWidth,
+        double workAreaHeight,
+        double minWidth = PortraitMinWidth,
+        double minHeight = PortraitMinHeight)
+    {
+        double availW = Math.Max(minWidth, (workAreaWidth > 0 ? workAreaWidth : 1920) - 24);
+        double availH = Math.Max(minHeight, (workAreaHeight > 0 ? workAreaHeight : 1040) - 24);
+
+        double effectiveAspect;
+        if (imageWidth is > 0 && imageHeight is > 0)
+        {
+            double singleAspect = (double)imageWidth.Value / imageHeight.Value;
+            effectiveAspect = viewMode == ReaderViewMode.DualPage && singleAspect < 1.15
+                ? Math.Clamp(singleAspect * 2.0, 0.9, 1.85)
+                : Math.Clamp(singleAspect, 0.48, 1.85);
+        }
+        else
+        {
+            effectiveAspect = viewMode == ReaderViewMode.DualPage ? 1.42 : 0.71;
+        }
+
+        const double chromeHeight = 74;
+        const double chromeWidthPadding = 24;
+        double targetW;
+        double targetH;
+
+        if (effectiveAspect < 0.98)
+        {
+            // 直式頁面：優先拉高貼合螢幕工作區高度，寬度依圖片原比例縮放形成長型視窗
+            targetH = Math.Clamp(Math.Round(availH * 0.88), minHeight, availH);
+            double canvasH = Math.Max(200, targetH - chromeHeight);
+            targetW = Math.Round(canvasH * effectiveAspect) + chromeWidthPadding;
+            double maxPortraitWidth = Math.Max(minWidth, Math.Min(availW, Math.Round(targetH * 0.94)));
+            targetW = Math.Clamp(targetW, minWidth, maxPortraitWidth);
+        }
+        else
+        {
+            // 橫式頁面或雙頁對開：依橫向比例展開寬度，並限制不超出螢幕工作區
+            targetH = Math.Clamp(Math.Round(availH * 0.85), minHeight, availH);
+            double canvasH = Math.Max(200, targetH - chromeHeight);
+            targetW = Math.Round(canvasH * effectiveAspect) + chromeWidthPadding;
+            if (targetW > availW)
+            {
+                targetW = availW;
+                targetH = Math.Clamp(
+                    Math.Round((targetW - chromeWidthPadding) / effectiveAspect + chromeHeight),
+                    minHeight,
+                    availH);
+            }
+            else
+            {
+                targetW = Math.Max(targetW, minWidth);
+            }
+        }
+
+        int autoWidth = (int)Math.Round(targetW);
+        int autoHeight = (int)Math.Round(targetH);
+        bool hasSavedDimensions = savedWidth is > 0 && savedHeight is > 0;
+
+        if (savedMaximized)
+        {
+            int fallbackW = hasSavedDimensions
+                ? (int)Math.Clamp(savedWidth!.Value, minWidth, availW)
+                : autoWidth;
+            int fallbackH = hasSavedDimensions
+                ? (int)Math.Clamp(savedHeight!.Value, minHeight, availH)
+                : autoHeight;
+            return new ReaderWindowInitialBounds(fallbackW, fallbackH, WindowState.Maximized);
+        }
+
+        if (hasSavedDimensions)
+        {
+            int clampedW = (int)Math.Clamp(savedWidth!.Value, minWidth, availW);
+            int clampedH = (int)Math.Clamp(savedHeight!.Value, minHeight, availH);
+            return new ReaderWindowInitialBounds(clampedW, clampedH, WindowState.Normal);
+        }
+
+        return new ReaderWindowInitialBounds(autoWidth, autoHeight, WindowState.Normal);
     }
 
     private void DetachViewModel(ReaderViewModel vm)
@@ -85,6 +289,8 @@ public partial class ReaderWindow : SukiWindow
         vm.ZoomModeResetRequested -= OnZoomModeResetRequested;
         vm.ZoomStepRequested -= OnZoomStepRequested;
         vm.FullscreenChanged -= OnFullscreenChanged;
+        vm.SwitchWorkRequested -= OnSwitchWorkRequested;
+        vm.CopyAuthorNameRequested -= OnCopyAuthorNameRequested;
         vm.PropertyChanged -= OnVmPropertyChanged;
 
         Viewport.CurrentPageChanged -= OnViewportPageChanged;
@@ -93,6 +299,12 @@ public partial class ReaderWindow : SukiWindow
         Viewport.TranslationToggledRequested -= OnViewportToggleTranslation;
         Viewport.CompareOriginalToggledRequested -= OnViewportToggleCompareOriginal;
         Viewport.ForceRetranslateCurrentPageRequested -= OnViewportForceRetranslate;
+        Viewport.DualPageCoverStandaloneToggledRequested -= OnViewportToggleDualPageCoverStandalone;
+        Viewport.BoundaryTurnAttempted -= OnViewportBoundaryTurnAttempted;
+        Viewport.PreviousWorkRequested -= OnViewportPreviousWorkRequested;
+        Viewport.NextWorkRequested -= OnViewportNextWorkRequested;
+        Viewport.CopyAuthorNameRequested -= OnViewportCopyAuthorNameRequested;
+        Viewport.OpenAuthorInGalleryRequested -= OnViewportOpenAuthorInGalleryRequested;
         Viewport.CustomEnhancementDialogRequested -= OnViewportCustomEnhancementRequested;
         Viewport.StatusNotificationRequested -= OnViewportStatusNotification;
     }
@@ -104,6 +316,9 @@ public partial class ReaderWindow : SukiWindow
         {
             case nameof(ReaderViewModel.IsRightToLeft):
                 Viewport.IsRightToLeft = _vm.IsRightToLeft;
+                break;
+            case nameof(ReaderViewModel.IsDualPageCoverStandalone):
+                Viewport.IsDualPageCoverStandalone = _vm.IsDualPageCoverStandalone;
                 break;
             case nameof(ReaderViewModel.ContinuousGapPx):
                 Viewport.ContinuousGapPx = _vm.ContinuousGapPx;
@@ -184,6 +399,25 @@ public partial class ReaderWindow : SukiWindow
 
     private void OnWindowPropertyChanged(object? sender, AvaloniaPropertyChangedEventArgs e)
     {
+        if (e.Property == ClientSizeProperty
+            && _initialSizingCompleted
+            && !_isApplyingInitialWindowBounds
+            && !_isSyncingFullscreen
+            && WindowState == WindowState.Normal
+            && !double.IsNaN(Width)
+            && !double.IsNaN(Height))
+        {
+            int curW = (int)Math.Round(Width);
+            int curH = (int)Math.Round(Height);
+            if (Math.Abs(curW - _appliedInitialWidth) >= 4 || Math.Abs(curH - _appliedInitialHeight) >= 4)
+            {
+                _userModifiedWindowBounds = true;
+                _lastNormalWidth = curW;
+                _lastNormalHeight = curH;
+            }
+            return;
+        }
+
         if (e.Property != WindowStateProperty || _isSyncingFullscreen)
         {
             return;
@@ -191,6 +425,15 @@ public partial class ReaderWindow : SukiWindow
 
         var newState = (WindowState)(e.NewValue ?? WindowState.Normal);
         var oldState = (WindowState)(e.OldValue ?? WindowState.Normal);
+
+        if (_initialSizingCompleted && !_isApplyingInitialWindowBounds && newState != WindowState.FullScreen && oldState != WindowState.FullScreen)
+        {
+            if (newState == WindowState.Maximized || (oldState == WindowState.Maximized && newState == WindowState.Normal))
+            {
+                _userModifiedWindowBounds = true;
+            }
+        }
+
         if (newState == WindowState.FullScreen)
         {
             _preFullscreenState = oldState == WindowState.FullScreen ? WindowState.Normal : oldState;
@@ -228,6 +471,81 @@ public partial class ReaderWindow : SukiWindow
     private void OnViewportToggleTranslation() => _vm?.ToggleTranslationCommand.Execute(null);
     private void OnViewportToggleCompareOriginal() => _vm?.ToggleCompareOriginalCommand.Execute(null);
     private void OnViewportForceRetranslate() => _vm?.ForceRetranslateCurrentPageCommand.Execute(null);
+    private void OnViewportToggleDualPageCoverStandalone() => _vm?.ToggleDualPageCoverStandaloneCommand.Execute(null);
+    private void OnViewportBoundaryTurnAttempted(bool isNext) => _vm?.HandleBoundaryTurnAttempt(isNext);
+    private void OnViewportPreviousWorkRequested() => _vm?.OpenPreviousSiblingCommand.Execute(null);
+    private void OnViewportNextWorkRequested() => _vm?.OpenNextSiblingCommand.Execute(null);
+    private void OnViewportCopyAuthorNameRequested() => _vm?.CopyAuthorNameCommand.Execute(null);
+    private void OnViewportOpenAuthorInGalleryRequested() => _vm?.OpenAuthorInGalleryCommand.Execute(null);
+
+    private void OnCopyAuthorNameRequested(string authorName)
+    {
+        if (string.IsNullOrWhiteSpace(authorName))
+        {
+            return;
+        }
+
+        _ = CopyTextToClipboardAsync(authorName);
+    }
+
+    private async Task CopyTextToClipboardAsync(string text)
+    {
+        try
+        {
+            var clipboard = TopLevel.GetTopLevel(this)?.Clipboard;
+            if (clipboard != null)
+            {
+                await clipboard.SetTextAsync(text);
+            }
+        }
+        catch
+        {
+        }
+    }
+
+    private void OnSwitchWorkRequested(string targetPath, int? initialPageOverride)
+    {
+        if (_vm == null || string.IsNullOrWhiteSpace(targetPath))
+        {
+            return;
+        }
+
+        var oldVm = _vm;
+        var session = oldVm.CaptureSessionSnapshot();
+        ReaderViewModel? nextVm = null;
+        try
+        {
+            nextVm = new ReaderViewModel(
+                oldVm.DataContext,
+                targetPath,
+                initialPageZeroBasedOverride: initialPageOverride,
+                inheritSession: session);
+            if (nextVm.PageCount <= 0)
+            {
+                nextVm.Dispose();
+                oldVm.TranslationStatusText = $"無法切換：目標內沒有可閱讀頁面（{Path.GetFileName(targetPath)}）";
+                return;
+            }
+        }
+        catch (Exception ex)
+        {
+            nextVm?.Dispose();
+            oldVm.TranslationStatusText = $"無法切換作品：{ex.Message}";
+            return;
+        }
+
+        _isSwitchingSiblingWork = true;
+        try
+        {
+            DataContext = nextVm;
+        }
+        finally
+        {
+            _isSwitchingSiblingWork = false;
+        }
+
+        oldVm.Dispose();
+    }
     private void OnViewportCustomEnhancementRequested() => _vm?.OpenEnhancementTabInDrawer();
     private void OnViewportStatusNotification(string title, string message)
     {
@@ -260,12 +578,26 @@ public partial class ReaderWindow : SukiWindow
                 break;
 
             case Key.PageDown:
-                Viewport.NextSpreadOrPage();
+                if (e.KeyModifiers.HasFlag(KeyModifiers.Control))
+                {
+                    _vm.OpenNextSiblingCommand.Execute(null);
+                }
+                else
+                {
+                    Viewport.NextSpreadOrPage();
+                }
                 e.Handled = true;
                 break;
 
             case Key.PageUp:
-                Viewport.PrevSpreadOrPage();
+                if (e.KeyModifiers.HasFlag(KeyModifiers.Control))
+                {
+                    _vm.OpenPreviousSiblingCommand.Execute(null);
+                }
+                else
+                {
+                    Viewport.PrevSpreadOrPage();
+                }
                 e.Handled = true;
                 break;
 
@@ -398,10 +730,25 @@ public partial class ReaderWindow : SukiWindow
 
     private void OnWindowClosed(object? sender, EventArgs e)
     {
+        Opened -= OnWindowOpened;
         PropertyChanged -= OnWindowPropertyChanged;
         Deactivated -= OnWindowDeactivated;
         if (_vm != null)
         {
+            if (_userModifiedWindowBounds)
+            {
+                bool isMaximized = WindowState == WindowState.Maximized
+                                   || (WindowState == WindowState.FullScreen && _preFullscreenState == WindowState.Maximized);
+                var existingPrefs = _vm.DataContext.Preferences;
+                int? saveWidth = WindowState == WindowState.Normal && !double.IsNaN(Width) && Width > 0
+                    ? (int)Math.Round(Width)
+                    : (_lastNormalWidth > 0 ? _lastNormalWidth : existingPrefs.ReaderWindowWidth);
+                int? saveHeight = WindowState == WindowState.Normal && !double.IsNaN(Height) && Height > 0
+                    ? (int)Math.Round(Height)
+                    : (_lastNormalHeight > 0 ? _lastNormalHeight : existingPrefs.ReaderWindowHeight);
+                _vm.DataContext.TrySaveReaderWindowBounds(saveWidth, saveHeight, isMaximized);
+            }
+
             DetachViewModel(_vm);
             _vm.Dispose();
             _vm = null;

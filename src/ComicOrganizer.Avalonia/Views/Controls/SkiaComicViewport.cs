@@ -32,6 +32,7 @@ public sealed class SkiaComicViewport : Control
     private int _currentPageIndex;
     private (int PageIndex, float X, float Y, float W, float H)? _highlightPanel;
     private bool _isRightToLeft = true;
+    private bool _isDualPageCoverStandalone;
     private int _continuousGapPx = ContinuousLayout.PageGap;
     private bool _isTranslationEnabled = true;
     private bool _isComparingOriginal;
@@ -63,6 +64,16 @@ public sealed class SkiaComicViewport : Control
     public event Action? TranslationToggledRequested;
     public event Action? CompareOriginalToggledRequested;
     public event Action? ForceRetranslateCurrentPageRequested;
+    public event Action? DualPageCoverStandaloneToggledRequested;
+    public event Action<bool>? BoundaryTurnAttempted;
+    public event Action? PreviousWorkRequested;
+    public event Action? NextWorkRequested;
+    public event Action? CopyAuthorNameRequested;
+    public event Action? OpenAuthorInGalleryRequested;
+
+    public bool HasPreviousWork { get; set; }
+    public bool HasNextWork { get; set; }
+    public string? AuthorDisplayName { get; set; }
 
     public void SetHighlightPanel(int pageIndex, float x, float y, float w, float h)
     {
@@ -91,7 +102,7 @@ public sealed class SkiaComicViewport : Control
             {
                 _pipeline.PageUpdated += OnPipelinePageUpdated;
                 EnsureContinuousLayout();
-                _pipeline.SetCurrentPageAndPreload(_currentPageIndex, _viewMode);
+                _pipeline.SetCurrentPageAndPreload(_currentPageIndex, _viewMode, coverStandalone: _isDualPageCoverStandalone);
             }
 
             InvalidateVisual();
@@ -122,7 +133,21 @@ public sealed class SkiaComicViewport : Control
             }
             else if (_pipeline != null)
             {
-                _pipeline.SetCurrentPageAndPreload(_currentPageIndex, _viewMode);
+                if (_viewMode == ReaderViewMode.DualPage && _pipeline.PageCount > 0)
+                {
+                    int aligned = DualPageSpreadPlanner.GetSpreadForPage(
+                        _pipeline.PageCount,
+                        _currentPageIndex,
+                        _isDualPageCoverStandalone,
+                        _pipeline.IsPageKnownWide).FirstPage;
+                    if (aligned != _currentPageIndex)
+                    {
+                        _currentPageIndex = aligned;
+                        CurrentPageChanged?.Invoke(aligned);
+                    }
+                }
+
+                _pipeline.SetCurrentPageAndPreload(_currentPageIndex, _viewMode, coverStandalone: _isDualPageCoverStandalone);
             }
 
             InvalidateVisual();
@@ -149,6 +174,34 @@ public sealed class SkiaComicViewport : Control
         {
             if (_isRightToLeft == value) return;
             _isRightToLeft = value;
+            InvalidateVisual();
+        }
+    }
+
+    public bool IsDualPageCoverStandalone
+    {
+        get => _isDualPageCoverStandalone;
+        set
+        {
+            if (_isDualPageCoverStandalone == value) return;
+            _isDualPageCoverStandalone = value;
+
+            if (_viewMode == ReaderViewMode.DualPage && _pipeline != null && _pipeline.PageCount > 0)
+            {
+                int aligned = DualPageSpreadPlanner.GetSpreadForPage(
+                    _pipeline.PageCount,
+                    _currentPageIndex,
+                    _isDualPageCoverStandalone,
+                    _pipeline.IsPageKnownWide).FirstPage;
+                if (aligned != _currentPageIndex)
+                {
+                    _currentPageIndex = aligned;
+                    CurrentPageChanged?.Invoke(aligned);
+                }
+
+                _pipeline.SetCurrentPageAndPreload(_currentPageIndex, _viewMode, coverStandalone: _isDualPageCoverStandalone);
+            }
+
             InvalidateVisual();
         }
     }
@@ -243,8 +296,14 @@ public sealed class SkiaComicViewport : Control
         if (_pipeline == null || _pipeline.PageCount == 0) return;
         int clamped = Math.Clamp(pageIndex, 0, _pipeline.PageCount - 1);
 
-        if (_viewMode == ReaderViewMode.DualPage && clamped > 0 && clamped >= _pipeline.PageCount)
-            clamped = _pipeline.PageCount - 1;
+        if (_viewMode == ReaderViewMode.DualPage)
+        {
+            clamped = DualPageSpreadPlanner.GetSpreadForPage(
+                _pipeline.PageCount,
+                clamped,
+                _isDualPageCoverStandalone,
+                _pipeline.IsPageKnownWide).FirstPage;
+        }
 
         bool changed = clamped != _currentPageIndex;
         _currentPageIndex = clamped;
@@ -264,7 +323,7 @@ public sealed class SkiaComicViewport : Control
         }
         else
         {
-            _pipeline.SetCurrentPageAndPreload(clamped, _viewMode);
+            _pipeline.SetCurrentPageAndPreload(clamped, _viewMode, coverStandalone: _isDualPageCoverStandalone);
         }
 
         if (changed)
@@ -276,17 +335,43 @@ public sealed class SkiaComicViewport : Control
     public void NextSpreadOrPage()
     {
         if (_pipeline == null || _pipeline.PageCount == 0) return;
-        int step = _viewMode == ReaderViewMode.DualPage ? 2 : 1;
-        int target = Math.Min(_pipeline.PageCount - 1, _currentPageIndex + step);
-        if (target != _currentPageIndex) GoToPage(target);
+        int? target = _viewMode == ReaderViewMode.DualPage
+            ? DualPageSpreadPlanner.GetNextSpreadStartPage(
+                _pipeline.PageCount,
+                _currentPageIndex,
+                _isDualPageCoverStandalone,
+                _pipeline.IsPageKnownWide)
+            : (_currentPageIndex + 1 < _pipeline.PageCount ? _currentPageIndex + 1 : null);
+
+        if (target.HasValue && target.Value != _currentPageIndex)
+        {
+            GoToPage(target.Value);
+        }
+        else
+        {
+            BoundaryTurnAttempted?.Invoke(true);
+        }
     }
 
     public void PrevSpreadOrPage()
     {
         if (_pipeline == null || _pipeline.PageCount == 0) return;
-        int step = _viewMode == ReaderViewMode.DualPage ? 2 : 1;
-        int target = Math.Max(0, _currentPageIndex - step);
-        if (target != _currentPageIndex) GoToPage(target);
+        int? target = _viewMode == ReaderViewMode.DualPage
+            ? DualPageSpreadPlanner.GetPrevSpreadStartPage(
+                _pipeline.PageCount,
+                _currentPageIndex,
+                _isDualPageCoverStandalone,
+                _pipeline.IsPageKnownWide)
+            : (_currentPageIndex > 0 ? _currentPageIndex - 1 : null);
+
+        if (target.HasValue && target.Value != _currentPageIndex)
+        {
+            GoToPage(target.Value);
+        }
+        else
+        {
+            BoundaryTurnAttempted?.Invoke(false);
+        }
     }
 
     protected override Size ArrangeOverride(Size finalSize)
@@ -395,23 +480,48 @@ public sealed class SkiaComicViewport : Control
     {
         if (_pipeline == null) return;
 
-        int p1 = _currentPageIndex;
-        int p2 = _currentPageIndex + 1;
-        bool hasSecond = p2 < _pipeline.PageCount;
+        var spread = DualPageSpreadPlanner.GetSpreadForPage(
+            _pipeline.PageCount,
+            _currentPageIndex,
+            _isDualPageCoverStandalone,
+            _pipeline.IsPageKnownWide);
+
+        int p1 = spread.FirstPage;
+        int? p2Opt = spread.SecondPage;
+        bool hasSecond = p2Opt.HasValue && p2Opt.Value < _pipeline.PageCount;
+        int p2 = p2Opt ?? -1;
 
         using var firstPage = _pipeline.AcquireForDisplay(p1, _isTranslationEnabled, _isComparingOriginal);
         using var secondPage = hasSecond
             ? _pipeline.AcquireForDisplay(p2, _isTranslationEnabled, _isComparingOriginal)
             : default;
 
-        if (firstPage.Image == null && secondPage.Image == null)
+        var imgA = firstPage.Image;
+        var imgB = secondPage.Image;
+        if (imgA != null)
+        {
+            _pipeline.RecordPageDimensions(p1, imgA.Width, imgA.Height);
+            if (DualPageSpreadPlanner.IsWidePage(imgA.Width, imgA.Height))
+            {
+                imgB = null;
+            }
+        }
+
+        if (imgB != null && hasSecond)
+        {
+            _pipeline.RecordPageDimensions(p2, imgB.Width, imgB.Height);
+            if (DualPageSpreadPlanner.IsWidePage(imgB.Width, imgB.Height))
+            {
+                imgB = null;
+            }
+        }
+
+        if (imgA == null && imgB == null)
         {
             DrawCenteredNotice(canvas, bounds, $"載入第 {p1 + 1} 頁中…");
             return;
         }
 
-        var imgA = firstPage.Image;
-        var imgB = secondPage.Image;
         if (imgA != null && imgB != null)
         {
             const float spreadGap = 6f;
@@ -768,18 +878,18 @@ public sealed class SkiaComicViewport : Control
     {
         menu.Items.Clear();
 
-        var enhanceHeader = new MenuItem { Header = "✨ 漫畫畫質優化預設 (組合 B)", IsEnabled = false };
+        var enhanceHeader = new MenuItem { Header = UiLocalization.T("✨ 漫畫畫質優化預設 (組合 B)", "✨ Image Enhancement Presets (Suite B)"), IsEnabled = false };
         menu.Items.Add(enhanceHeader);
 
-        AddPresetItem(menu, ReaderImageEnhancementPreset.Off, "原圖關閉（僅高品質取樣）");
-        AddPresetItem(menu, ReaderImageEnhancementPreset.MangaCrisp, "✨ 漫畫清晰增強（銳化＋墨線壓實）");
-        AddPresetItem(menu, ReaderImageEnhancementPreset.VintageBleach, "📜 老舊掃描漂白（強去泛黃＋對比）");
-        AddPresetItem(menu, ReaderImageEnhancementPreset.ColorVivid, "🎨 彩漫生動增艷（鮮明增色＋清晰）");
-        AddPresetItem(menu, ReaderImageEnhancementPreset.NightEyeCare, "🌙 夜間護眼降亮（暖色柔光＋零氣泡色差）");
+        AddPresetItem(menu, ReaderImageEnhancementPreset.Off, UiLocalization.T("原圖關閉（僅高品質取樣）", "Off (High-Quality Sampling Only)"));
+        AddPresetItem(menu, ReaderImageEnhancementPreset.MangaCrisp, UiLocalization.T("✨ 漫畫清晰增強（銳化＋墨線壓實）", "✨ Manga Crisp (Sharpen & Ink)"));
+        AddPresetItem(menu, ReaderImageEnhancementPreset.VintageBleach, UiLocalization.T("📜 老舊掃描漂白（強去泛黃＋對比）", "📜 Vintage Scan Bleach (De-yellow & Contrast)"));
+        AddPresetItem(menu, ReaderImageEnhancementPreset.ColorVivid, UiLocalization.T("🎨 彩漫生動增艷（鮮明增色＋清晰）", "🎨 Vivid Color (Boost & Sharpen)"));
+        AddPresetItem(menu, ReaderImageEnhancementPreset.NightEyeCare, UiLocalization.T("🌙 夜間護眼降亮（暖色柔光＋零氣泡色差）", "🌙 Night Eye Care (Warm Dimming)"));
 
         var hqItem = new MenuItem
         {
-            Header = "高品質重取樣 (Catmull-Rom 抗摩爾紋)",
+            Header = UiLocalization.T("高品質重取樣 (Catmull-Rom 抗摩爾紋)", "High-Quality Resampling (Catmull-Rom)"),
             ToggleType = MenuItemToggleType.CheckBox,
             IsChecked = _enhancementOptions.HighQualitySampling
         };
@@ -792,7 +902,7 @@ public sealed class SkiaComicViewport : Control
         };
         menu.Items.Add(hqItem);
 
-        var customItem = new MenuItem { Header = "🎛️ 自訂畫質參數微調（銳化 / 黑白點 / Gamma）…" };
+        var customItem = new MenuItem { Header = UiLocalization.T("🎛️ 自訂畫質參數微調（銳化 / 黑白點 / Gamma）…", "🎛️ Custom Enhancement Settings…") };
         customItem.Click += (_, _) => CustomEnhancementDialogRequested?.Invoke();
         menu.Items.Add(customItem);
 
@@ -801,38 +911,90 @@ public sealed class SkiaComicViewport : Control
         // 插件式 AI / 單頁深度超解析度重繪
         var plugins = ImageEnhancerPluginManager.GetPlugins();
         bool hasSr = _pipeline?.IsPageSuperRes(_currentPageIndex) ?? false;
+        int pageOneBased = _currentPageIndex + 1;
         foreach (var plugin in plugins)
         {
             var srItem = new MenuItem
             {
-                Header = $"{plugin.DisplayName}（第 {_currentPageIndex + 1} 頁）",
+                Header = UiLocalization.T($"{plugin.DisplayName}（第 {pageOneBased} 頁）", $"{plugin.DisplayName} (Page {pageOneBased})"),
                 IsEnabled = plugin.IsAvailable && _pipeline != null && !_pipeline.IsPageSuperResBusy(_currentPageIndex)
             };
             srItem.Click += async (_, _) =>
             {
                 if (_pipeline == null) return;
                 int targetPage = _currentPageIndex;
-                StatusNotificationRequested?.Invoke("超解析重繪", $"正在為第 {targetPage + 1} 頁執行 {plugin.DisplayName}…");
+                StatusNotificationRequested?.Invoke(
+                    UiLocalization.T("超解析重繪", "Super-Resolution"),
+                    UiLocalization.T($"正在為第 {targetPage + 1} 頁執行 {plugin.DisplayName}…", $"Running {plugin.DisplayName} on Page {targetPage + 1}…"));
                 bool ok = await _pipeline.RunSinglePageSuperResAsync(targetPage, plugin);
                 StatusNotificationRequested?.Invoke(
-                    "超解析重繪",
-                    ok ? $"第 {targetPage + 1} 頁已完成深度線條超解析重繪。" : $"第 {targetPage + 1} 頁超解析重繪未執行或失敗。");
+                    UiLocalization.T("超解析重繪", "Super-Resolution"),
+                    ok
+                        ? UiLocalization.T($"第 {targetPage + 1} 頁已完成深度線條超解析重繪。", $"Super-resolution finished for Page {targetPage + 1}.")
+                        : UiLocalization.T($"第 {targetPage + 1} 頁超解析重繪未執行或失敗。", $"Super-resolution failed or skipped for Page {targetPage + 1}."));
             };
             menu.Items.Add(srItem);
         }
 
         if (hasSr)
         {
-            var clearSrItem = new MenuItem { Header = $"🗑️ 清除本頁（第 {_currentPageIndex + 1} 頁）超解析重繪" };
+            var clearSrItem = new MenuItem
+            {
+                Header = UiLocalization.T($"🗑️ 清除本頁（第 {pageOneBased} 頁）超解析重繪", $"🗑️ Clear Super-Resolution (Page {pageOneBased})")
+            };
             clearSrItem.Click += (_, _) => _pipeline?.ClearSinglePageSuperRes(_currentPageIndex);
             menu.Items.Add(clearSrItem);
         }
 
         menu.Items.Add(new Separator());
 
+        var coverStandaloneItem = new MenuItem
+        {
+            Header = UiLocalization.T("📖 雙頁模式：封面獨立顯示", "📖 Dual Page: Standalone Cover"),
+            ToggleType = MenuItemToggleType.CheckBox,
+            IsChecked = _isDualPageCoverStandalone
+        };
+        coverStandaloneItem.Click += (_, _) => DualPageCoverStandaloneToggledRequested?.Invoke();
+        menu.Items.Add(coverStandaloneItem);
+
+        var prevWorkItem = new MenuItem
+        {
+            Header = UiLocalization.T("⬅ 切至同目錄上一本 (Ctrl+PageUp)", "⬅ Previous Work in Folder (Ctrl+PageUp)"),
+            IsEnabled = HasPreviousWork
+        };
+        prevWorkItem.Click += (_, _) => PreviousWorkRequested?.Invoke();
+        menu.Items.Add(prevWorkItem);
+
+        var nextWorkItem = new MenuItem
+        {
+            Header = UiLocalization.T("➡ 切至同目錄下一本 (Ctrl+PageDown)", "➡ Next Work in Folder (Ctrl+PageDown)"),
+            IsEnabled = HasNextWork
+        };
+        nextWorkItem.Click += (_, _) => NextWorkRequested?.Invoke();
+        menu.Items.Add(nextWorkItem);
+
+        if (!string.IsNullOrWhiteSpace(AuthorDisplayName))
+        {
+            menu.Items.Add(new Separator());
+
+            var copyAuthorItem = new MenuItem
+            {
+                Header = UiLocalization.T($"📋 複製作者名稱：{AuthorDisplayName}", $"📋 Copy Author Name: {AuthorDisplayName}")
+            };
+            copyAuthorItem.Click += (_, _) => CopyAuthorNameRequested?.Invoke();
+            menu.Items.Add(copyAuthorItem);
+
+            var openAuthorGalleryItem = new MenuItem
+            {
+                Header = UiLocalization.T($"🖼 主程式導回作者畫廊：{AuthorDisplayName}", $"🖼 Open Author in Gallery: {AuthorDisplayName}")
+            };
+            openAuthorGalleryItem.Click += (_, _) => OpenAuthorInGalleryRequested?.Invoke();
+            menu.Items.Add(openAuthorGalleryItem);
+        }
+
         var toggleTrans = new MenuItem
         {
-            Header = "🌐 AI 漫畫翻譯 (T)",
+            Header = UiLocalization.T("🌐 AI 漫畫翻譯 (T)", "🌐 AI Comic Translation (T)"),
             ToggleType = MenuItemToggleType.CheckBox,
             IsChecked = _isTranslationEnabled
         };
@@ -841,14 +1003,17 @@ public sealed class SkiaComicViewport : Control
 
         var compareItem = new MenuItem
         {
-            Header = "👁️ 暫時顯示原文對照 (Space)",
+            Header = UiLocalization.T("👁️ 暫時顯示原文對照 (Space)", "👁️ Show Original Page (Space)"),
             ToggleType = MenuItemToggleType.CheckBox,
             IsChecked = _isComparingOriginal
         };
         compareItem.Click += (_, _) => CompareOriginalToggledRequested?.Invoke();
         menu.Items.Add(compareItem);
 
-        var retranslateItem = new MenuItem { Header = $"🔄 重新辨識並翻譯本頁（第 {_currentPageIndex + 1} 頁）" };
+        var retranslateItem = new MenuItem
+        {
+            Header = UiLocalization.T($"🔄 重新辨識並翻譯本頁（第 {pageOneBased} 頁）", $"🔄 Re-run OCR & Translate (Page {pageOneBased})")
+        };
         retranslateItem.Click += (_, _) => ForceRetranslateCurrentPageRequested?.Invoke();
         menu.Items.Add(retranslateItem);
     }

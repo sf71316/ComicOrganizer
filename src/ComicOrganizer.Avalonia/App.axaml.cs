@@ -22,6 +22,7 @@ public partial class App : Application
         if (ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
         {
             GlobalPopupLightDismissHelper.Install();
+            UiLocalization.InstallContextMenuLocalization();
             _dataContext = new AppDataContext(args: Program.StartupArgs);
             _dataContext.ApplyInitialTheme();
 

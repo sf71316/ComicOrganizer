@@ -52,6 +52,7 @@ public sealed class ReaderPagePipeline : IDisposable
 
     private readonly Dictionary<int, List<OcrBlock>> _pageBlocks = new();
     private readonly Dictionary<int, string> _pageErrors = new();
+    private readonly Dictionary<int, (int Width, int Height)> _pageDimensions = new();
     private readonly HashSet<int> _ocrAttemptedPages = new();
     private readonly HashSet<int> _translatingPages = new();
     private readonly HashSet<int> _superResBusyPages = new();
@@ -82,7 +83,11 @@ public sealed class ReaderPagePipeline : IDisposable
             idx => SkiaPageRenderer.DecodeFromSource(_source, idx),
             cacheCap: Math.Max(6, cacheCap));
 
-        _renderer.PageReady += idx => PageUpdated?.Invoke(idx);
+        _renderer.PageReady += idx =>
+        {
+            RecordDecodedPageDimensions(idx);
+            PageUpdated?.Invoke(idx);
+        };
     }
 
     public IReaderSource Source => _source;
@@ -133,7 +138,11 @@ public sealed class ReaderPagePipeline : IDisposable
         }
     }
 
-    public void SetCurrentPageAndPreload(int pageIndex, ReaderViewMode viewMode, int preloadRadius = 2)
+    public void SetCurrentPageAndPreload(
+        int pageIndex,
+        ReaderViewMode viewMode,
+        int preloadRadius = 2,
+        bool coverStandalone = false)
     {
         if (_disposed || PageCount == 0) return;
         pageIndex = Math.Clamp(pageIndex, 0, PageCount - 1);
@@ -141,8 +150,9 @@ public sealed class ReaderPagePipeline : IDisposable
 
         if (viewMode == ReaderViewMode.DualPage)
         {
-            _renderer.SetProtectedRange(pageIndex, Math.Min(PageCount - 1, pageIndex + 1));
-            _renderer.RequestSpreadAndAround(pageIndex, 2, preloadRadius);
+            var spread = DualPageSpreadPlanner.GetSpreadForPage(PageCount, pageIndex, coverStandalone, IsPageKnownWide);
+            _renderer.SetProtectedRange(spread.FirstPage, spread.LastPage);
+            _renderer.RequestSpreadAndAround(spread.FirstPage, spread.IsSingle ? 1 : 2, preloadRadius);
         }
         else
         {
@@ -211,6 +221,62 @@ public sealed class ReaderPagePipeline : IDisposable
         return default;
     }
 
+    public void RecordPageDimensions(int index, int width, int height)
+    {
+        if (_disposed || index < 0 || index >= PageCount || width <= 0 || height <= 0)
+        {
+            return;
+        }
+
+        lock (_sync)
+        {
+            _pageDimensions[index] = (width, height);
+        }
+    }
+
+    private void RecordDecodedPageDimensions(int index)
+    {
+        if (_disposed || index < 0 || index >= PageCount)
+        {
+            return;
+        }
+
+        using var lease = _renderer.AcquirePeek(index);
+        if (lease != null)
+        {
+            RecordPageDimensions(index, lease.Image.Width, lease.Image.Height);
+        }
+    }
+
+    /// <summary>
+    /// 依已快取（或本機資料夾極速檔頭探測）尺寸判斷第 <paramref name="index"/> 頁是否為橫向跨頁寬圖。
+    /// 壓縮檔與 PDF 僅使用已解碼快取，避免阻塞 UI 執行緒。
+    /// </summary>
+    public bool IsPageKnownWide(int index)
+    {
+        if (_disposed || index < 0 || index >= PageCount)
+        {
+            return false;
+        }
+
+        if (TryGetPageDimensions(index, out int w, out int h))
+        {
+            return DualPageSpreadPlanner.IsWidePage(w, h);
+        }
+
+        if (_source is FolderReaderSource)
+        {
+            var probed = SkiaPageRenderer.TryProbePageDimensions(_source, index);
+            if (probed is { } dims)
+            {
+                RecordPageDimensions(index, dims.Width, dims.Height);
+                return DualPageSpreadPlanner.IsWidePage(dims.Width, dims.Height);
+            }
+        }
+
+        return false;
+    }
+
     public bool TryGetPageDimensions(int index, out int width, out int height)
     {
         width = 0;
@@ -219,10 +285,18 @@ public sealed class ReaderPagePipeline : IDisposable
 
         lock (_sync)
         {
+            if (_pageDimensions.TryGetValue(index, out var cached))
+            {
+                width = cached.Width;
+                height = cached.Height;
+                return true;
+            }
+
             if (_superResImages.TryGetValue(index, out var sr))
             {
                 width = sr.Width;
                 height = sr.Height;
+                _pageDimensions[index] = (width, height);
                 return true;
             }
         }
@@ -232,6 +306,7 @@ public sealed class ReaderPagePipeline : IDisposable
         {
             width = lease.Image.Width;
             height = lease.Image.Height;
+            RecordPageDimensions(index, width, height);
             return true;
         }
 

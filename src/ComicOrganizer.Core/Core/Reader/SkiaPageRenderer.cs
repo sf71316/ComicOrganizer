@@ -123,6 +123,49 @@ public sealed class SkiaPageRenderer : IDisposable
         _worker.Start();
     }
 
+    /// <summary>僅解析第 index 頁的圖片寬高（只讀取檔頭資訊、不做全圖像素解碼）；失敗回 null。</summary>
+    public static (int Width, int Height)? TryProbePageDimensions(IReaderSource source, int index)
+    {
+        try
+        {
+            if (index < 0 || index >= source.PageCount)
+            {
+                return null;
+            }
+
+            if (source is ISkiaBitmapSource skiaSource)
+            {
+                using var directBmp = skiaSource.OpenPageBitmap(index);
+                return directBmp is { Width: > 0, Height: > 0 }
+                    ? (directBmp.Width, directBmp.Height)
+                    : null;
+            }
+
+            using var stream = source.OpenPage(index);
+            if (stream.CanSeek)
+            {
+                using var codec = SKCodec.Create(stream);
+                if (codec != null && codec.Info.Width > 0 && codec.Info.Height > 0)
+                {
+                    return (codec.Info.Width, codec.Info.Height);
+                }
+                return null;
+            }
+
+            using var ms = new MemoryStream();
+            stream.CopyTo(ms);
+            ms.Position = 0;
+            using var bufferedCodec = SKCodec.Create(ms);
+            return bufferedCodec != null && bufferedCodec.Info.Width > 0 && bufferedCodec.Info.Height > 0
+                ? (bufferedCodec.Info.Width, bufferedCodec.Info.Height)
+                : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
     /// <summary>來源 bytes 或直接 bitmap 來源 → 完整解碼成 raster SKImage（背景執行緒亦可呼叫）。一般模式的預設 producer。</summary>
     public static SKImage? DecodeFromSource(IReaderSource source, int index)
     {

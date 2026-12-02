@@ -1,3 +1,4 @@
+using Avalonia.Controls;
 using Avalonia.Threading;
 using ComicOrganizer.Avalonia.ViewModels;
 using SukiUI.Controls;
@@ -53,6 +54,7 @@ public partial class MainWindow : SukiWindow
         {
             _boundViewModel = vm;
             vm.NavigateToPageRequested += OnNavigateToPageRequested;
+            vm.ActivateMainWindowRequested += OnActivateMainWindowRequested;
 
             // 盡早回報，讓頁面第一次載入封面時就用正確的縮放比例
             ReportDisplayScale();
@@ -69,8 +71,22 @@ public partial class MainWindow : SukiWindow
         if (_boundViewModel is not null)
         {
             _boundViewModel.NavigateToPageRequested -= OnNavigateToPageRequested;
+            _boundViewModel.ActivateMainWindowRequested -= OnActivateMainWindowRequested;
             _boundViewModel = null;
         }
+    }
+
+    private void OnActivateMainWindowRequested()
+    {
+        Dispatcher.UIThread.Post(() =>
+        {
+            if (WindowState == WindowState.Minimized)
+            {
+                WindowState = WindowState.Normal;
+            }
+
+            Activate();
+        });
     }
 
     private void OnNavigateToPageRequested(ViewModelBase pageVm)
